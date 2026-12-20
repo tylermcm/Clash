@@ -1,34 +1,64 @@
-# Managed by ./ctl - run `./ctl up` rather than `docker compose up` directly,
-# so configs are rendered first and the right profiles/images are used.
+# Managed by ./ctl - use `./ctl up` / `./ctl restart` rather than `docker compose` directly,
+# so configs are rendered first and the right images/profiles are used.
+x-hardening: &hardening
+  restart: unless-stopped
+  # host networking: needed for UDP (Hysteria2) performance, IPv6 and port hopping
+  network_mode: host
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  read_only: true
+  tmpfs: [/tmp]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
 services:
   sing-box:
+    <<: *hardening
     image: ${SINGBOX_IMAGE:-ghcr.io/sagernet/sing-box:v1.14.10}
     container_name: homeproxy-sing-box
-    restart: unless-stopped
-    # host networking: needed for UDP (Hysteria2) performance, IPv6, and port hopping
-    network_mode: host
+    # NET_BIND_SERVICE: listen on 443. DAC_OVERRIDE: read the 0600 config files owned by you.
+    cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]
     volumes:
       - ./out/server:/etc/sing-box:ro
       - sing-box-data:/var/lib/sing-box
     command: ["-D", "/var/lib/sing-box", "-C", "/etc/sing-box", "run"]
-    logging:
-      driver: json-file
-      options: { max-size: "10m", max-file: "3" }
 
   # Optional: Cloudflare Tunnel fallback (enabled when CF_TUNNEL_TOKEN is set).
   cloudflared:
-    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    <<: *hardening
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2026.12.2}
     container_name: homeproxy-cloudflared
     profiles: ["cloudflare"]
-    restart: unless-stopped
-    network_mode: host
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
     depends_on: [sing-box]
-    logging:
-      driver: json-file
-      options: { max-size: "10m", max-file: "3" }
+
+  # Optional: keep SERVER_ADDRESS (a hostname on Cloudflare DNS) pointed at your home IP.
+  ddns:
+    <<: *hardening
+    image: ${DDNS_IMAGE:-favonia/cloudflare-ddns:1}
+    container_name: homeproxy-ddns
+    profiles: ["ddns"]
+    user: "1000:1000"
+    environment:
+      CLOUDFLARE_API_TOKEN: ${DDNS_CF_API_TOKEN:-}
+      DOMAINS: ${SERVER_ADDRESS:-}
+      PROXIED: "false"
+      IP6_PROVIDER: "none"
+
+  # Subscription server: serves out/sub/<token>/... on 127.0.0.1 only (SUB_ENABLED=true).
+  sub:
+    <<: *hardening
+    image: ${SUB_IMAGE:-python:3.13-alpine}
+    container_name: homeproxy-sub
+    profiles: ["sub"]
+    cap_add: [DAC_OVERRIDE]
+    volumes:
+      - ./out/sub:/www:ro
+      - ./scripts/subserver.py:/subserver.py:ro
+    command: ["python3", "-I", "/subserver.py", "/www", "127.0.0.1", "${SUB_PORT:-10081}"]
 
 volumes:
   sing-box-data:

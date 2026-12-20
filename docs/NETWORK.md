@@ -2,61 +2,83 @@
 
 ## 1. Port forwarding
 
-Run `./ctl ports`. On your router (usually http://192.168.1.1 or http://192.168.0.1 →
-"Port Forwarding" / "Virtual Server" / "NAT"), forward:
+Run `./ctl ports`. On your router (usually http://192.168.1.1 or http://192.168.0.1, under
+"Port Forwarding", "Virtual Server" or "NAT"), forward:
 
 | Protocol | External port | Internal IP | Internal port |
 |---|---|---|---|
-| TCP | 443 | your server's LAN IP | 443 |
-| UDP | 443 | your server's LAN IP | 443 |
-| UDP | 20000-40000 (only if `HY2_PORT_HOP_RANGE` set) | server | 20000-40000 |
+| TCP | 443 | server's LAN IP | 443 |
+| UDP | 64443 | server's LAN IP | 64443 |
+| UDP | 60000-65000 (only if `HY2_PORT_HOP_RANGE` is set) | server | same range |
 
-Give the server a **DHCP reservation** (static LAN IP) so the forward doesn't break.
+* Give the server a **DHCP reservation**, so its LAN IP never changes.
+* Something already on 443 (Nginx Proxy Manager, Plex, a NAS UI)? Set `REALITY_PORT=8443`
+  or any free TCP port and forward that instead. 443 looks most natural, but other ports work.
+* Host firewall (`ufw`): allow SSH **first** so you don't lock yourself out, then the
+  proxy ports:
+  ```bash
+  sudo ufw allow OpenSSH          # or your custom SSH port - do this BEFORE enabling ufw
+  sudo ufw allow 443/tcp && sudo ufw allow 64443/udp
+  sudo ufw allow 60000:65000/udp  # only with port hopping
+  ```
 
-Something already on 443 (a web server, Plex, Nginx Proxy Manager...)? Set
-`REALITY_PORT=8443` and `HY2_PORT=8443` (or any free port) and forward that instead.
-REALITY is fine on non-443 ports, though 443 looks most natural.
+## 2. CGNAT check
 
-Host firewall (`ufw`, `firewalld`) must allow the same ports:
+Compare the **WAN IP on your router's status page** with `curl -4 ifconfig.me`. If they
+differ, or the router's WAN IP is in `100.64.x.x`–`100.127.x.x`, your ISP uses
+carrier-grade NAT and nothing from outside can reach you over IPv4. `./ctl doctor` flags
+the obvious case. Options:
 
-```bash
-sudo ufw allow 443/tcp && sudo ufw allow 443/udp
-# with port hopping:
-sudo ufw allow 20000:40000/udp
-```
-
-## 2. Check you're not behind CGNAT
-
-Compare the **WAN IP shown in your router's status page** with `curl -4 ifconfig.me`.
-If they differ, or the router's WAN IP starts with `100.64`–`100.127`, your ISP uses
-carrier-grade NAT and nothing from outside can reach you. Options:
-
-* Ask your ISP for a public IPv4 address. Often free; some charge a small fee.
+* Ask your ISP for a public IPv4 address. Often free, sometimes a small fee.
+* Use IPv6 (section 4) if your ISP provides it.
 * Use the [Cloudflare tunnel](CLOUDFLARE.md), which needs no inbound ports.
-* Starlink and many 5G home internet providers (T-Mobile, Verizon) are CGNAT.
+
+Starlink and most 5G home internet (T-Mobile, Verizon) are CGNAT on IPv4.
 
 ## 3. Dynamic IP
 
-Residential IPs usually stay the same for weeks or months, but they can change. Options:
+Residential IPs usually stay the same for weeks or months, but they do change, and you
+can't fix it from China if your profiles contain the raw IP. Set up a hostname:
 
-* Do nothing. If it stops working, run `./ctl doctor`. It tells you if your IP changed.
-  Then `./ctl restart` and re-import the profile.
-* **Recommended:** buy a cheap domain (Cloudflare Registrar, Porkbun, ~$10/yr) and
-  point `home.yourdomain.com` at your IP with a DDNS updater (e.g.
-  [favonia/cloudflare-ddns](https://github.com/favonia/cloudflare-ddns), or your router's
-  built-in DDNS). Set `SERVER_ADDRESS=home.yourdomain.com`. The same domain also
-  serves the Cloudflare tunnel.
-* Avoid free DDNS domains (duckdns.org, no-ip): many are DNS-poisoned or blocked in China.
-  Use a DNS-only (grey-cloud) record for the home hostname, not proxied (orange).
+1. Buy a domain on [Cloudflare Registrar](https://www.cloudflare.com/products/registrar/)
+   (at-cost, ~$10/yr), or move an existing domain's DNS to Cloudflare (free plan).
+2. Create an API token: Cloudflare dashboard → My Profile → API Tokens → Create Token →
+   "Edit zone DNS" template → limit it to your zone.
+3. In `config.env`:
+   ```
+   SERVER_ADDRESS=home.yourdomain.com
+   DDNS_CF_API_TOKEN=<token>
+   ```
+4. `./ctl restart`. The `homeproxy-ddns` container creates and updates the record. It's
+   **DNS only** (grey cloud), never proxied, and IPv4 only. Check with `./ctl doctor`.
 
-## 4. Upload speed
+Your router's built-in DDNS works too, if it supports your provider. Avoid free
+dynamic-DNS domains (duckdns.org, no-ip): many are DNS-poisoned or blocked in China.
 
-Your browsing speed in China is limited by your home **upload** speed. Cable plans
-often have only 10–35 Mbps up, which is fine for browsing and 1080p video. Fiber is ideal.
+## 4. IPv6 (optional)
 
-## 5. Surviving reboots
+Many US ISPs give every device a public IPv6 address, and Chinese mobile networks have
+good IPv6. Check with `curl -6 ifconfig.me` on the server. To use it:
 
-The containers restart automatically (`restart: unless-stopped`) as long as Docker
-starts at boot (`sudo systemctl enable docker`). Port-hopping iptables rules are **not**
-persistent. If you use port hopping, add `@reboot cd /path/to/homeproxy && ./ctl up` to
-root's crontab (`sudo crontab -e`).
+* Your router's **IPv6 firewall** must allow inbound TCP 443 and UDP 64443 to the server's
+  IPv6 address. That is a separate setting from IPv4 port forwarding.
+* Set `SERVER_ADDRESS` to that IPv6 address, or to a hostname with an AAAA record. Profiles
+  enable IPv6 automatically for IPv6 literals.
+* Note: if your server has public IPv6 and the router allows it, the proxy is reachable on
+  IPv6 even without any port forward. That's harmless, since it requires your keys, but
+  worth knowing.
+
+## 5. Upload speed
+
+Your speed in China is capped by your home **upload** speed. Cable plans often have
+only 10–35 Mbps up, which is fine for browsing and 1080p video. Fiber is ideal. Set
+`HY2_UP_MBPS` to about 90% of your measured upload to enable Hysteria2's Brutal mode.
+
+## 6. Surviving reboots and power cuts
+
+* Containers restart by themselves (`restart: unless-stopped`) once Docker starts at boot:
+  `sudo systemctl enable docker`.
+* Port-hopping iptables rules are not persistent. Run `sudo ./ctl boot-install` once,
+  which installs a small systemd unit that restores them.
+* Then reboot once and run `./ctl doctor` to confirm everything came back.
+* Set your BIOS to "power on after AC loss" if available, and consider a cheap UPS.

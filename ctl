@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import urllib.parse
@@ -37,33 +38,63 @@ OUT_DIR = Path(os.environ.get("CTL_OUT", ROOT / "out"))
 SECRETS_FILE = STATE_DIR / "secrets.json"
 CERT_FILE = STATE_DIR / "hy2.crt"
 KEY_FILE = STATE_DIR / "hy2.key"
+HOP_STATE = STATE_DIR / "port-hop.applied"
 
 DEFAULTS = {
     "SERVER_ADDRESS": "",
+    "USERS": "me",
     "REALITY_PORT": "443",
-    "REALITY_SNI": "www.microsoft.com",
+    "REALITY_SNI": "",            # empty -> ./ctl init picks one from REALITY_TARGETS
     "REALITY_HANDSHAKE_PORT": "443",
     "HY2_ENABLED": "true",
-    "HY2_PORT": "443",
+    "HY2_PORT": "64443",
     "HY2_PORT_HOP_RANGE": "",
     "HY2_OBFS": "false",
     "HY2_SNI": "www.bing.com",
     "HY2_MASQUERADE": "https://www.bing.com",
+    "HY2_UP_MBPS": "",
+    "HY2_DOWN_MBPS": "",
     "CF_HOSTNAME": "",
     "CF_TUNNEL_TOKEN": "",
+    "CF_CONNECT_ADDRESS": "",
     "CF_LOCAL_PORT": "10080",
-    "USERS": "me",
+    "DDNS_CF_API_TOKEN": "",
     "ALLOW_LAN_ACCESS": "false",
+    "SERVER_SELF_PORTS": "22",
+    "SUB_ENABLED": "true",
+    "SUB_PORT": "10081",
+    "SUB_HOSTNAME": "",
+    "SERVER_BLOCK_CN": "true",
     "CLIENT_MIXED_PORT": "7890",
-    "SINGBOX_IMAGE": "ghcr.io/sagernet/sing-box:v1.14.10",
-    "CLOUDFLARED_IMAGE": "cloudflare/cloudflared:latest",
     "LOG_LEVEL": "warn",
+    "SINGBOX_IMAGE": "ghcr.io/sagernet/sing-box:v1.14.10",
+    "CLOUDFLARED_IMAGE": "cloudflare/cloudflared:2026.12.2",
+    "DDNS_IMAGE": "favonia/cloudflare-ddns:1",
+    "SUB_IMAGE": "python:3.13-alpine",
 }
 
-# Rule data mirrored on jsDelivr's China-reachable CDN edge, because raw GitHub
-# downloads are unreliable from mainland China.
-GEO_MIRROR = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release"
-SB_RULESET_MIRROR = "https://testingcf.jsdelivr.net/gh/SagerNet"
+# Candidate REALITY targets: big foreign sites reachable from China with TLS 1.3 + HTTP/2,
+# not fronted by Cloudflare, and not on Xray's "raises block risk" list (apple / icloud /
+# microsoft / .cn / .ru / .ir). `./ctl init` picks one at random so installs don't all share
+# a single fingerprintable default. `./ctl doctor` re-checks whichever one you use.
+REALITY_TARGETS = [
+    "www.target.com", "www.bestbuy.com", "www.homedepot.com", "www.lowes.com",
+    "www.costco.com", "www.walmart.com", "www.fedex.com", "www.ups.com",
+    "www.dell.com", "www.hp.com", "www.amd.com", "www.nvidia.com", "www.cisco.com",
+    "www.oracle.com", "www.salesforce.com", "www.logitech.com", "www.ebay.com",
+]
+RISKY_SNI = re.compile(r"(apple|icloud|microsoft)|\.(cn|ru|ir)$", re.I)
+
+# Hostname that clients use to reach services on the server itself (e.g. SSH) through
+# the proxy. Reserved special-use domain (RFC 8375), never resolves on the internet.
+SELF_HOST = "server.home.arpa"
+
+# Rule data mirrored on jsDelivr's China-reachable edge (raw GitHub is unreliable in China).
+META_RULES = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat"
+SERVER_GEOIP_CN_URLS = [
+    "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
+    f"{META_RULES}@sing/geo/geoip/cn.srs",
+]
 
 
 # --------------------------------------------------------------------------- utils
@@ -85,9 +116,26 @@ def truthy(v: str) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _parse_value(v: str, where: str) -> str:
+    v = v.strip()
+    if v[:1] in ("'", '"'):
+        q = v[0]
+        end = v.find(q, 1)
+        if end < 0:
+            die(f"{where}: unterminated quote")
+        rest = v[end + 1:].strip()
+        if rest and not rest.startswith("#"):
+            die(f"{where}: unexpected text after closing quote")
+        return v[1:end]
+    return re.sub(r"\s+#.*$", "", v).strip()
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULTS)
     if CONFIG_FILE.exists():
+        if CONFIG_FILE.stat().st_mode & 0o077:
+            warn(f"{CONFIG_FILE} is readable by other users (chmod 600 it)")
+        seen: set[str] = set()
         for n, raw in enumerate(CONFIG_FILE.read_text().splitlines(), 1):
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -95,29 +143,31 @@ def load_config() -> dict:
             if "=" not in line:
                 die(f"{CONFIG_FILE}:{n}: expected KEY=VALUE")
             k, v = line.split("=", 1)
-            k, v = k.strip(), v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-                v = v[1:-1]
-            else:
-                v = re.sub(r"\s+#.*$", "", v)  # trailing comment
-            cfg[k] = v
-    # environment overrides (handy for CI / one-off runs)
+            k = k.strip()
+            if k in seen:
+                warn(f"{CONFIG_FILE}:{n}: {k} is set more than once; the last one wins")
+            seen.add(k)
+            if k not in DEFAULTS:
+                warn(f"{CONFIG_FILE}:{n}: unknown setting {k} (ignored)")
+                continue
+            cfg[k] = _parse_value(v, f"{CONFIG_FILE}:{n}")
+    # environment overrides (used by tests / one-off runs)
     for k in DEFAULTS:
-        if k in os.environ:
+        if k in os.environ and os.environ[k] != cfg[k]:
+            if not os.environ.get("CTL_QUIET_ENV"):
+                warn(f"{k} overridden from environment")
             cfg[k] = os.environ[k]
+    validate(cfg)
     return cfg
 
 
+USER_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
+_LABEL = r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+HOST_RE = re.compile(rf"(?=.{{1,253}}$){_LABEL}(\.{_LABEL})*")
+
+
 def users_of(cfg: dict) -> list[str]:
-    users = [u.strip() for u in cfg["USERS"].split(",") if u.strip()]
-    for u in users:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", u):
-            die(f"invalid user name {u!r} (letters, digits, _ . - only)")
-    if not users:
-        die("USERS is empty")
-    if len(set(users)) != len(users):
-        die("USERS contains duplicates")
-    return users
+    return [u.strip() for u in cfg["USERS"].split(",") if u.strip()]
 
 
 def port(cfg: dict, key: str) -> int:
@@ -132,19 +182,98 @@ def port(cfg: dict, key: str) -> int:
 
 def hop_range(cfg: dict) -> tuple[int, int] | None:
     r = cfg["HY2_PORT_HOP_RANGE"].strip()
-    if not r:
+    if not r or not truthy(cfg["HY2_ENABLED"]):
         return None
     m = re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", r)
     if not m:
-        die("HY2_PORT_HOP_RANGE must look like 20000-40000")
+        die("HY2_PORT_HOP_RANGE must look like 60000-65000")
     a, b = int(m.group(1)), int(m.group(2))
     if not (1 <= a < b <= 65535):
         die("HY2_PORT_HOP_RANGE is not a valid ascending range")
     return a, b
 
 
+def self_ports(cfg: dict) -> list[int]:
+    out = []
+    for p in re.split(r"[,\s]+", cfg["SERVER_SELF_PORTS"].strip()):
+        if not p:
+            continue
+        if not p.isdigit() or not 1 <= int(p) <= 65535:
+            die(f"SERVER_SELF_PORTS: bad port {p!r}")
+        out.append(int(p))
+    return out
+
+
+def mbps(cfg: dict, key: str) -> int | None:
+    v = cfg[key].strip()
+    if not v:
+        return None
+    if not v.isdigit() or int(v) <= 0:
+        die(f"{key} must be a positive whole number of Mbps")
+    return int(v)
+
+
+def normalize_host(h: str, key: str) -> str:
+    h = h.strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h:
+        return h
+    if _is_ip(h) or HOST_RE.fullmatch(h):
+        return h
+    die(f"{key}={h!r} is not a plain IP address or hostname (no scheme, no :port)")
+
+
+def validate(cfg: dict) -> None:
+    users = users_of(cfg)
+    if not users:
+        die("USERS is empty")
+    for u in users:
+        if not USER_RE.fullmatch(u):
+            die(f"invalid user name {u!r} (letters, digits, _ . - only, max 32)")
+    if len(set(users)) != len(users):
+        die("USERS contains duplicates")
+    for k in ("REALITY_PORT", "REALITY_HANDSHAKE_PORT", "HY2_PORT", "CF_LOCAL_PORT", "CLIENT_MIXED_PORT", "SUB_PORT"):
+        port(cfg, k)
+    hop_range(cfg)
+    self_ports(cfg)
+    mbps(cfg, "HY2_UP_MBPS")
+    mbps(cfg, "HY2_DOWN_MBPS")
+    cfg["SERVER_ADDRESS"] = normalize_host(cfg["SERVER_ADDRESS"], "SERVER_ADDRESS")
+    cfg["CF_HOSTNAME"] = normalize_host(cfg["CF_HOSTNAME"], "CF_HOSTNAME")
+    cfg["CF_CONNECT_ADDRESS"] = normalize_host(cfg["CF_CONNECT_ADDRESS"], "CF_CONNECT_ADDRESS")
+    cfg["SUB_HOSTNAME"] = normalize_host(cfg["SUB_HOSTNAME"], "SUB_HOSTNAME")
+    for k in ("REALITY_SNI", "HY2_SNI"):
+        if cfg[k] and not HOST_RE.fullmatch(cfg[k]):
+            die(f"{k}={cfg[k]!r} must be a hostname")
+    if cfg["LOG_LEVEL"] not in ("trace", "debug", "info", "warn", "error", "fatal", "panic"):
+        die(f"LOG_LEVEL={cfg['LOG_LEVEL']!r} is not a sing-box log level")
+    if (port(cfg, "REALITY_PORT") == port(cfg, "CF_LOCAL_PORT")):
+        die("REALITY_PORT and CF_LOCAL_PORT must differ")
+    if bool(cfg["CF_HOSTNAME"]) != bool(cfg["CF_TUNNEL_TOKEN"]):
+        warn("set both CF_HOSTNAME and CF_TUNNEL_TOKEN for the Cloudflare fallback "
+             "(one of them is empty)")
+    if cfg["DDNS_CF_API_TOKEN"] and not (cfg["SERVER_ADDRESS"] and not _is_ip(cfg["SERVER_ADDRESS"])):
+        die("DDNS_CF_API_TOKEN needs SERVER_ADDRESS set to the hostname to keep updated")
+
+
 def b64url(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _is_ip(h: str) -> bool:
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_ipv6(h: str) -> bool:
+    try:
+        return ipaddress.ip_address(h).version == 6
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------- X25519 (RFC 7748)
@@ -199,21 +328,23 @@ def reality_public_from_private(priv_b64: str) -> str:
 # ------------------------------------------------------------------------ secrets
 
 def new_user() -> dict:
-    return {"uuid": str(uuid.uuid4()), "hy2_password": secrets.token_urlsafe(24)}
+    return {"uuid": str(uuid.uuid4()), "hy2_password": secrets.token_urlsafe(24),
+            "controller_secret": secrets.token_urlsafe(24), "sub_token": secrets.token_urlsafe(24)}
 
 
-def gen_cert(cfg: dict) -> None:
+def gen_cert(sni: str) -> None:
     if not shutil.which("openssl"):
-        die("openssl is required (apt install openssl)")
+        die("openssl is required (e.g. sudo apt install openssl)")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    sni = cfg["HY2_SNI"]
-    subprocess.run(
+    r = subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
          "-sha256", "-nodes", "-days", "3650",
          "-keyout", str(KEY_FILE), "-out", str(CERT_FILE),
          "-subj", f"/CN={sni}", "-addext", f"subjectAltName=DNS:{sni}"],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        capture_output=True, text=True,
     )
+    if r.returncode != 0:
+        die(f"openssl failed to create the Hysteria2 certificate:\n{r.stderr.strip()}")
     os.chmod(KEY_FILE, 0o600)
 
 
@@ -234,6 +365,7 @@ def load_secrets() -> dict:
 
 def save_secrets(s: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
     tmp = SECRETS_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(s, indent=2) + "\n")
     os.chmod(tmp, 0o600)
@@ -254,13 +386,26 @@ def ensure_secrets(cfg: dict, force: bool = False) -> dict:
     if "ws_path" not in s:
         s["ws_path"] = "/" + secrets.token_urlsafe(18)
         changed = True
-    s.setdefault("users", {})
-    for u in users_of(cfg):
-        if u not in s["users"]:
-            s["users"][u] = new_user()
+    users = s.setdefault("users", {})
+    active = users_of(cfg)
+    for u in active:
+        if u not in users:
+            users[u] = new_user()
             changed = True
-    if force or not CERT_FILE.exists() or not KEY_FILE.exists():
-        gen_cert(cfg)
+        else:
+            for k in ("controller_secret", "sub_token"):
+                if k not in users[u]:
+                    users[u][k] = secrets.token_urlsafe(24)
+                    changed = True
+    # Users removed from USERS lose their credentials for good (re-adding issues new ones).
+    for u in [u for u in users if u not in active]:
+        del users[u]
+        changed = True
+    if force or not CERT_FILE.exists() or not KEY_FILE.exists() or s.get("cert_sni") != cfg["HY2_SNI"]:
+        if CERT_FILE.exists() and not force and s.get("cert_sni") not in (None, cfg["HY2_SNI"]):
+            warn("HY2_SNI changed: new Hysteria2 certificate - every device must re-import its profile")
+        gen_cert(cfg["HY2_SNI"])
+        s["cert_sni"] = cfg["HY2_SNI"]
         changed = True
     if changed:
         save_secrets(s)
@@ -282,13 +427,15 @@ def detect_public_ip() -> str | None:
 
 
 def server_address(cfg: dict) -> str:
-    addr = cfg["SERVER_ADDRESS"].strip()
+    addr = cfg["SERVER_ADDRESS"]
     if addr:
         return addr
     ip = detect_public_ip()
     if not ip:
         die("could not detect your public IP; set SERVER_ADDRESS in config.env")
-    warn(f"SERVER_ADDRESS not set, using detected public IP {ip}")
+    warn(f"SERVER_ADDRESS not set, baking the current public IP {ip} into client profiles.\n"
+         "         If your ISP changes it while you're in China you lose access - set up a\n"
+         "         hostname + DDNS (docs/NETWORK.md#3-dynamic-ip) before you rely on this.")
     return ip
 
 
@@ -299,11 +446,53 @@ def is_cgnat(addr: str) -> bool:
         return False
 
 
+def host_addresses() -> list[str]:
+    """Every address configured on this host's interfaces (for the LAN-protection rules)."""
+    addrs: set[str] = set()
+    if shutil.which("ip"):
+        r = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True)
+        for m in re.finditer(r"\binet6?\s+([0-9a-fA-F:.]+)/(\d+)", r.stdout):
+            try:
+                a = ipaddress.ip_address(m.group(1))
+            except ValueError:
+                continue
+            if not a.is_loopback:
+                addrs.add(str(a))
+    # fallbacks for minimal systems without iproute2
+    fib = Path("/proc/net/fib_trie")
+    if fib.exists():
+        lines = fib.read_text().splitlines()
+        for i, l in enumerate(lines):
+            if "/32 host LOCAL" in l and i > 0:
+                m = re.search(r"([0-9.]+)\s*$", lines[i - 1])
+                if m and not m.group(1).startswith("127."):
+                    addrs.add(m.group(1))
+    v6 = Path("/proc/net/if_inet6")
+    if v6.exists():
+        for l in v6.read_text().splitlines():
+            h = l.split()[0]
+            a = ipaddress.ip_address(":".join(h[i:i + 4] for i in range(0, 32, 4)))
+            if not a.is_loopback:
+                addrs.add(str(a))
+    lan = _lan_ip()
+    if lan:
+        addrs.add(lan)
+    return sorted(addrs)
+
+
 # ------------------------------------------------------------------ server config
 
-def server_config(cfg: dict, s: dict, container_paths: bool = True) -> dict:
+def _hy2_masquerade(url: str):
+    if url.startswith(("http://", "https://")):
+        # rewrite_host so probes get a normal page instead of "400 bad host" from the target
+        return {"type": "proxy", "url": url, "rewrite_host": True}
+    return url
+
+
+def server_config(cfg: dict, s: dict, container_paths: bool = True,
+                  public_ips: list[str] | None = None) -> dict:
     users = users_of(cfg)
-    cert_dir = "/etc/sing-box" if container_paths else str(OUT_DIR / "server")
+    srv_dir = "/etc/sing-box" if container_paths else str(OUT_DIR / "server")
     inbounds = [{
         "type": "vless",
         "tag": "vless-reality",
@@ -320,6 +509,8 @@ def server_config(cfg: dict, s: dict, container_paths: bool = True) -> dict:
                               "server_port": port(cfg, "REALITY_HANDSHAKE_PORT")},
                 "private_key": s["reality"]["private_key"],
                 "short_id": [s["reality"]["short_id"]],
+                # reject replayed ClientHellos older than this (keep phone clocks on auto time)
+                "max_time_difference": "2m",
             },
         },
     }]
@@ -333,14 +524,19 @@ def server_config(cfg: dict, s: dict, container_paths: bool = True) -> dict:
             "tls": {
                 "enabled": True,
                 "alpn": ["h3"],
-                "certificate_path": f"{cert_dir}/hy2.crt",
-                "key_path": f"{cert_dir}/hy2.key",
+                "certificate_path": f"{srv_dir}/hy2.crt",
+                "key_path": f"{srv_dir}/hy2.key",
             },
         }
+        up, down = mbps(cfg, "HY2_UP_MBPS"), mbps(cfg, "HY2_DOWN_MBPS")
+        if up:
+            hy2["up_mbps"] = up
+        if down:
+            hy2["down_mbps"] = down
         if truthy(cfg["HY2_OBFS"]):
             hy2["obfs"] = {"type": "salamander", "password": s["hy2_obfs_password"]}
         elif cfg["HY2_MASQUERADE"]:
-            hy2["masquerade"] = cfg["HY2_MASQUERADE"]
+            hy2["masquerade"] = _hy2_masquerade(cfg["HY2_MASQUERADE"])
         inbounds.append(hy2)
     if cfg["CF_HOSTNAME"]:
         inbounds.append({
@@ -354,20 +550,73 @@ def server_config(cfg: dict, s: dict, container_paths: bool = True) -> dict:
                           "early_data_header_name": "Sec-WebSocket-Protocol"},
         })
 
+    # ---- routing: what the server is allowed to connect to on behalf of clients
     rules: list[dict] = []
-    if not truthy(cfg["ALLOW_LAN_ACCESS"]):
-        # Don't let the proxy be used to reach your home LAN / router admin page.
-        rules += [
+    sp = self_ports(cfg)
+    if truthy(cfg["SUB_ENABLED"]) and port(cfg, "SUB_PORT") not in sp:
+        sp.append(port(cfg, "SUB_PORT"))
+    if sp:
+        # server.home.arpa:<port> -> this machine's own localhost (SSH etc. through the proxy)
+        rules.append({"domain": [SELF_HOST], "port": sp, "action": "route",
+                      "outbound": "direct", "override_address": "127.0.0.1"})
+    rules.append({"domain": [SELF_HOST], "action": "reject"})
+
+    block_ip: list[dict] = [{"ip_cidr": ["127.0.0.0/8", "::1/128", "0.0.0.0/8"], "action": "reject"}]
+    lan_blocked = not truthy(cfg["ALLOW_LAN_ACCESS"])
+    if lan_blocked:
+        own = sorted(set(public_ips or []))
+        block_ip += [
             {"ip_is_private": True, "action": "reject"},
-            {"action": "resolve", "strategy": "prefer_ipv4"},
-            {"ip_is_private": True, "action": "reject"},
+            # CGNAT/Tailscale, IETF special, benchmark ranges + this host's own addresses
+            {"ip_cidr": ["100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15"]
+                        + [f"{ip}/{128 if ':' in ip else 32}" for ip in own],
+             "action": "reject"},
         ]
+        # Limitation: sing-box routes a UDP session by its FIRST destination, so a client that
+        # holds valid credentials can reuse one UDP session to reach other addresses. TCP and
+        # each new UDP session are checked. (Verified in tests/e2e.sh; udp_connect doesn't help.)
+    rules += block_ip
+    rules.append({"action": "resolve", "strategy": "prefer_ipv4"})
+    rules += block_ip
+
+    rule_set = []
+    if truthy(cfg["SERVER_BLOCK_CN"]) and (OUT_DIR / "server" / "geoip-cn.srs").exists():
+        # Refuse to relay traffic back into China: a server that does so is a classic
+        # tell-tale for the GFW, and Chinese sites should go direct from the client anyway.
+        rules.append({"rule_set": ["geoip-cn"], "action": "reject"})
+        rule_set.append({"type": "local", "tag": "geoip-cn", "format": "binary",
+                         "path": f"{srv_dir}/geoip-cn.srs"})
+    route = {"rules": rules, "final": "direct"}
+    if rule_set:
+        route["rule_set"] = rule_set
     return {
         "log": {"level": cfg["LOG_LEVEL"], "timestamp": True},
         "inbounds": inbounds,
         "outbounds": [{"type": "direct", "tag": "direct"}],
-        "route": {"rules": rules, "final": "direct"},
+        "route": route,
     }
+
+
+def fetch_server_geoip(cfg: dict, quiet: bool) -> None:
+    dst = OUT_DIR / "server" / "geoip-cn.srs"
+    if not truthy(cfg["SERVER_BLOCK_CN"]):
+        dst.unlink(missing_ok=True)
+        return
+    if dst.exists() and (dst.stat().st_size > 1000) and not os.environ.get("CTL_REFRESH_GEO"):
+        return
+    for url in SERVER_GEOIP_CN_URLS:
+        try:
+            with urllib.request.urlopen(url, timeout=20) as r:
+                data = r.read()
+            if len(data) > 1000:
+                tmp = dst.with_suffix(".tmp")
+                tmp.write_bytes(data)
+                tmp.replace(dst)
+                return
+        except Exception:
+            continue
+    if not quiet:
+        warn("could not download the China IP list; SERVER_BLOCK_CN skipped for now")
 
 
 # ------------------------------------------------------------------ client configs
@@ -387,10 +636,13 @@ def client_nodes(cfg: dict, s: dict, user: str, addr: str) -> list[dict]:
             "port": port(cfg, "HY2_PORT"), "password": u["hy2_password"],
             "sni": cfg["HY2_SNI"], "pin": cert_sha256(), "hop": hop_range(cfg),
             "obfs": s["hy2_obfs_password"] if truthy(cfg["HY2_OBFS"]) else None,
+            # client download == server upload; also the Brutal rate the server sends at
+            "down": mbps(cfg, "HY2_UP_MBPS"),
         })
     if cfg["CF_HOSTNAME"]:
         nodes.append({
-            "kind": "cfws", "name": "Cloudflare-WS", "server": cfg["CF_HOSTNAME"],
+            "kind": "cfws", "name": "Cloudflare-WS",
+            "server": cfg["CF_CONNECT_ADDRESS"] or cfg["CF_HOSTNAME"],
             "port": 443, "uuid": u["uuid"], "host": cfg["CF_HOSTNAME"],
             "path": s["ws_path"],
         })
@@ -404,7 +656,9 @@ def mihomo_proxy(n: dict) -> dict:
             "uuid": n["uuid"], "network": "tcp", "tls": True, "udp": True,
             "flow": "xtls-rprx-vision", "servername": n["sni"],
             "client-fingerprint": "chrome",
-            "reality-opts": {"public-key": n["pbk"], "short-id": n["sid"]},
+            # real Chrome offers X25519MLKEM768; without it the "chrome" hello stands out
+            "reality-opts": {"public-key": n["pbk"], "short-id": n["sid"],
+                             "support-x25519mlkem768": True},
         }
     if n["kind"] == "hy2":
         p = {
@@ -418,6 +672,8 @@ def mihomo_proxy(n: dict) -> dict:
         if n["obfs"]:
             p["obfs"] = "salamander"
             p["obfs-password"] = n["obfs"]
+        if n["down"]:
+            p["down"] = f"{n['down']} Mbps"
         return p
     if n["kind"] == "cfws":
         return {
@@ -431,29 +687,35 @@ def mihomo_proxy(n: dict) -> dict:
     raise ValueError(n["kind"])
 
 
-def mihomo_config(cfg: dict, nodes: list[dict], test_mode: bool = False) -> dict:
+def _mihomo_rule_provider(behavior: str, path: str) -> dict:
+    return {"type": "http", "behavior": behavior, "format": "mrs",
+            "url": f"{META_RULES}@meta/geo/{path}.mrs",
+            "path": f"./ruleset/{path.replace('/', '-').replace('!', 'not-')}.mrs",
+            "interval": 86400,
+            # Downloaded through your own server: works even when jsDelivr is flaky in China.
+            # If a download fails the profile still loads; the rule is just empty until retry.
+            "proxy": "Proxy"}
+
+
+def mihomo_config(cfg: dict, nodes: list[dict], controller_secret: str,
+                  test_mode: bool = False) -> dict:
     names = [n["name"] for n in nodes]
     domestic_dns = ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"]
+    any_v6 = any(_is_ipv6(n["server"]) for n in nodes)
     conf = {
         "mixed-port": port(cfg, "CLIENT_MIXED_PORT"),
         "allow-lan": False,
         "mode": "rule",
         "log-level": "info",
-        "ipv6": False,
+        "ipv6": any_v6,
         "unified-delay": True,
         "tcp-concurrent": True,
         "find-process-mode": "off",
+        # Local control API (GUI apps replace this with their own). The secret stops random
+        # websites from flipping your client to DIRECT through the browser.
         "external-controller": "127.0.0.1:9090",
+        "secret": controller_secret,
         "profile": {"store-selected": True, "store-fake-ip": True},
-        "geodata-mode": True,
-        "geo-auto-update": True,
-        "geo-update-interval": 72,
-        "geox-url": {
-            "geoip": f"{GEO_MIRROR}/geoip.dat",
-            "geosite": f"{GEO_MIRROR}/geosite.dat",
-            "mmdb": f"{GEO_MIRROR}/country.mmdb",
-            "asn": f"{GEO_MIRROR}/GeoLite2-ASN.mmdb",
-        },
         "sniffer": {
             "enable": True,
             "sniff": {"HTTP": {"ports": [80, "8080-8880"], "override-destination": True},
@@ -469,36 +731,45 @@ def mihomo_config(cfg: dict, nodes: list[dict], test_mode: bool = False) -> dict
             "fake-ip-filter": ["*.lan", "*.local", "+.msftconnecttest.com",
                                "+.msftncsi.com", "time.*.com", "ntp.*.com",
                                "+.stun.*.*", "localhost.ptlogin2.qq.com"],
-            # Used only to look up the proxy server's own hostname and the DoH hosts.
             "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+            # used to look up your server's hostname
             "proxy-server-nameserver": domestic_dns,
-            # Domestic names resolve in China (fast + correct CDN), everything else
-            # is resolved by Cloudflare/Google *through the proxy* so it can't be poisoned.
+            # Domestic names resolve in China (fast, correct CDN); foreign ones are resolved
+            # by Cloudflare/Google *through your server* so they can't be poisoned.
             "nameserver": domestic_dns,
             "nameserver-policy": {
-                "geosite:geolocation-!cn": ["https://1.1.1.1/dns-query#Proxy",
-                                            "https://8.8.8.8/dns-query#Proxy"],
+                "rule-set:geolocation-not-cn": ["https://1.1.1.1/dns-query#Proxy",
+                                                "https://8.8.8.8/dns-query#Proxy"],
             },
         },
         "proxies": [mihomo_proxy(n) for n in nodes],
         "proxy-groups": [
             {"name": "Proxy", "type": "select", "proxies": ["Auto"] + names + ["DIRECT"]},
+            # fallback = use the first node (REALITY) while it's healthy, else the next one
             {"name": "Auto", "type": "fallback", "proxies": names,
              "url": "https://www.gstatic.com/generate_204", "interval": 120,
              "timeout": 5000, "lazy": False},
         ],
+        "rule-providers": {
+            "private": _mihomo_rule_provider("domain", "geosite/private"),
+            "cn": _mihomo_rule_provider("domain", "geosite/cn"),
+            "geolocation-not-cn": _mihomo_rule_provider("domain", "geosite/geolocation-!cn"),
+            "private-ip": _mihomo_rule_provider("ipcidr", "geoip/private"),
+            "cn-ip": _mihomo_rule_provider("ipcidr", "geoip/cn"),
+        },
         "rules": [
-            "GEOSITE,private,DIRECT",
-            "GEOIP,private,DIRECT,no-resolve",
-            "GEOSITE,cn,DIRECT",
-            "GEOSITE,geolocation-!cn,Proxy",
-            "GEOIP,CN,DIRECT",
+            f"DOMAIN,{SELF_HOST},Proxy",
+            "RULE-SET,private,DIRECT",
+            "RULE-SET,private-ip,DIRECT,no-resolve",
+            "RULE-SET,cn,DIRECT",
+            "RULE-SET,geolocation-not-cn,Proxy",
+            "RULE-SET,cn-ip,DIRECT",
             "MATCH,Proxy",
         ],
     }
     if test_mode:
-        # No geo databases / external DNS in the offline end-to-end test.
-        for k in ("geodata-mode", "geo-auto-update", "geo-update-interval", "geox-url", "sniffer"):
+        # Offline end-to-end test: no rule downloads, no external DNS, everything proxied.
+        for k in ("sniffer", "rule-providers"):
             conf.pop(k, None)
         conf["dns"] = {"enable": False}
         conf["rules"] = ["MATCH,Proxy"]
@@ -528,6 +799,8 @@ def singbox_outbound(n: dict) -> dict:
             o["hop_interval"] = "30s"
         if n["obfs"]:
             o["obfs"] = {"type": "salamander", "password": n["obfs"]}
+        if n["down"]:
+            o["down_mbps"] = n["down"]
         return o
     if n["kind"] == "cfws":
         return {
@@ -545,11 +818,13 @@ def singbox_outbound(n: dict) -> dict:
 def singbox_client_config(cfg: dict, nodes: list[dict], test_mode: bool = False) -> dict:
     names = [n["name"] for n in nodes]
     server_hosts = sorted({n["server"] for n in nodes if not _is_ip(n["server"])})
-    rs = lambda tag, kind, name: {
-        "type": "remote", "tag": tag, "format": "binary",
-        "url": f"{SB_RULESET_MIRROR}/sing-{kind}@rule-set/{name}.srs",
-        "download_detour": "direct", "update_interval": "3d",
-    }
+
+    def rs(tag: str, path: str) -> dict:
+        return {"type": "remote", "tag": tag, "format": "binary",
+                "url": f"{META_RULES}@sing/geo/{path}.srs",
+                # fetched through your own server; cached in cache.db after the first success
+                "download_detour": "Proxy", "update_interval": "3d"}
+
     conf = {
         "log": {"level": "warn", "timestamp": True},
         "dns": {
@@ -559,11 +834,11 @@ def singbox_client_config(cfg: dict, nodes: list[dict], test_mode: bool = False)
                 {"type": "fakeip", "tag": "dns-fake", "inet4_range": "198.18.0.0/15"},
             ],
             "rules": ([{"domain": server_hosts, "server": "dns-cn"}] if server_hosts else []) + [
-                {"rule_set": "geosite-cn", "server": "dns-cn"},
+                {"rule_set": ["geosite-cn"], "server": "dns-cn"},
                 {"query_type": ["A", "AAAA"], "server": "dns-fake"},
             ],
             "final": "dns-remote",
-            "strategy": "ipv4_only",
+            "strategy": "prefer_ipv4",
         },
         "inbounds": [
             {"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"],
@@ -583,11 +858,11 @@ def singbox_client_config(cfg: dict, nodes: list[dict], test_mode: bool = False)
             "rules": [
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
+                {"domain": [SELF_HOST], "outbound": "Proxy"},
                 {"ip_is_private": True, "outbound": "direct"},
                 {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct"},
             ],
-            "rule_set": [rs("geosite-cn", "geosite", "geosite-cn"),
-                         rs("geoip-cn", "geoip", "geoip-cn")],
+            "rule_set": [rs("geosite-cn", "geosite/cn"), rs("geoip-cn", "geoip/cn")],
             "final": "Proxy",
             "auto_detect_interface": True,
             "default_domain_resolver": "dns-cn",
@@ -605,16 +880,8 @@ def singbox_client_config(cfg: dict, nodes: list[dict], test_mode: bool = False)
     return conf
 
 
-def _is_ip(h: str) -> bool:
-    try:
-        ipaddress.ip_address(h)
-        return True
-    except ValueError:
-        return False
-
-
 def _host_for_uri(h: str) -> str:
-    return f"[{h}]" if ":" in h and _is_ip(h) else h
+    return f"[{h}]" if _is_ipv6(h) else h
 
 
 def share_link(n: dict) -> str:
@@ -627,14 +894,15 @@ def share_link(n: dict) -> str:
                   "type": "tcp", "headerType": "none"}
         return f"vless://{n['uuid']}@{h}:{n['port']}?{q(params)}#{frag}"
     if n["kind"] == "hy2":
-        pin = ":".join(n["pin"][i:i + 2] for i in range(0, len(n["pin"]), 2)).upper()
-        params = {"sni": n["sni"], "alpn": "h3", "insecure": "1", "pinSHA256": pin}
+        # No insecure=1: apps that can't pin the certificate should import the full profile.
+        params = {"sni": n["sni"], "alpn": "h3", "pinSHA256": n["pin"]}
         if n["obfs"]:
             params.update({"obfs": "salamander", "obfs-password": n["obfs"]})
+        ports = str(n["port"])
         if n["hop"]:
-            params["mport"] = f"{n['hop'][0]}-{n['hop'][1]}"
+            ports += f",{n['hop'][0]}-{n['hop'][1]}"   # official multi-port form
         pw = urllib.parse.quote(n["password"], safe="")
-        return f"hysteria2://{pw}@{h}:{n['port']}/?{q(params)}#{frag}"
+        return f"hysteria2://{pw}@{h}:{ports}/?{q(params)}#{frag}"
     if n["kind"] == "cfws":
         params = {"encryption": "none", "security": "tls", "sni": n["host"], "fp": "chrome",
                   "type": "ws", "host": n["host"], "path": n["path"] + "?ed=2048"}
@@ -649,7 +917,8 @@ _PLAIN_KEY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 
 def _yk(k) -> str:
     k = str(k)
-    return k if _PLAIN_KEY.match(k) and k.lower() not in ("true", "false", "null", "yes", "no", "on", "off") else json.dumps(k, ensure_ascii=False)
+    plain = _PLAIN_KEY.match(k) and k.lower() not in ("true", "false", "null", "yes", "no", "on", "off")
+    return k if plain else json.dumps(k, ensure_ascii=False)
 
 
 def _ys(v) -> str:
@@ -695,91 +964,184 @@ def to_yaml(obj, indent: int = 0) -> str:
 
 def write(path: Path, text: str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    os.chmod(path, mode)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.chmod(tmp, mode)
+    tmp.replace(path)
 
 
 def render(cfg: dict, quiet: bool = False, test_mode: bool = False) -> dict:
+    if not cfg["REALITY_SNI"]:
+        die("REALITY_SNI is empty - run ./ctl init (it picks one) or set it in config.env")
     s = ensure_secrets(cfg)
-    # Drop users that were removed from USERS so they lose access on next restart.
     active = users_of(cfg)
     addr = server_address(cfg)
     if is_cgnat(addr):
         warn(f"{addr} is a carrier-grade NAT address: inbound connections to your home "
              "will not work. Use the Cloudflare tunnel (CF_HOSTNAME / CF_TUNNEL_TOKEN).")
+    if RISKY_SNI.search(cfg["REALITY_SNI"]):
+        warn(f"REALITY_SNI={cfg['REALITY_SNI']} is a target Xray warns raises the GFW block risk")
 
+    for d in (OUT_DIR, OUT_DIR / "server", OUT_DIR / "clients"):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
     srv = OUT_DIR / "server"
-    write(srv / "config.json", json.dumps(server_config(cfg, s, container_paths=not test_mode), indent=2) + "\n")
+    if not test_mode:
+        fetch_server_geoip(cfg, quiet)
+    else:
+        (srv / "geoip-cn.srs").unlink(missing_ok=True)
+    own_ips: list[str] = []
+    if not truthy(cfg["ALLOW_LAN_ACCESS"]):
+        # The proxy must not be usable to reach this machine itself via any of its addresses.
+        own_ips = host_addresses()
+        if _is_ip(addr):
+            own_ips.append(addr)
+        elif not test_mode:
+            pub = detect_public_ip()
+            if pub:
+                own_ips.append(pub)
+    write(srv / "config.json",
+          json.dumps(server_config(cfg, s, container_paths=not test_mode, public_ips=own_ips),
+                     indent=2) + "\n")
     shutil.copyfile(CERT_FILE, srv / "hy2.crt")
     shutil.copyfile(KEY_FILE, srv / "hy2.key")
-    os.chmod(srv / "hy2.key", 0o644)  # container runs as non-root; directory itself is private
-    os.chmod(srv, 0o755)
+    os.chmod(srv / "hy2.key", 0o600)
 
-    result = {"server": str(srv / "config.json"), "clients": {}}
+    result = {"server": str(srv / "config.json"), "address": addr, "clients": {}}
     for u in active:
         nodes = client_nodes(cfg, s, u, addr)
         d = OUT_DIR / "clients" / u
         write(d / "clash.yaml",
               "# Clash / mihomo profile generated by ./ctl - keep private, it contains your keys.\n"
-              f"# Import into Clash Verge Rev, FlClash, Clash Meta for Android, Stash, Karing...\n"
-              + to_yaml(mihomo_config(cfg, nodes, test_mode)))
+              "# Import into Clash Verge Rev, FlClash, Clash Meta for Android, Stash, Karing...\n"
+              + to_yaml(mihomo_config(cfg, nodes, s["users"][u]["controller_secret"], test_mode)))
         write(d / "sing-box.json", json.dumps(singbox_client_config(cfg, nodes, test_mode), indent=2) + "\n")
         links = [share_link(n) for n in nodes]
         write(d / "links.txt", "\n".join(links) + "\n")
-        result["clients"][u] = {"dir": str(d), "links": links}
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(OUT_DIR, 0o700)
-    # remove output for users no longer configured
-    cdir = OUT_DIR / "clients"
-    for p in cdir.iterdir() if cdir.exists() else []:
+        result["clients"][u] = {"dir": str(d), "links": links, "subs": sub_urls(cfg, s, u)}
+        if truthy(cfg["SUB_ENABLED"]):
+            sd = OUT_DIR / "sub" / s["users"][u]["sub_token"]
+            sd.mkdir(parents=True, exist_ok=True)
+            for f in ("clash.yaml", "sing-box.json", "links.txt"):
+                shutil.copyfile(d / f, sd / f)
+            write(sd / "links.b64", base64.b64encode(("\n".join(links) + "\n").encode()).decode())
+    # remove output for users no longer configured (and their subscription URLs)
+    for p in (OUT_DIR / "clients").iterdir():
         if p.is_dir() and p.name not in active:
             shutil.rmtree(p)
+    tokens = {s["users"][u]["sub_token"] for u in active} if truthy(cfg["SUB_ENABLED"]) else set()
+    subdir = OUT_DIR / "sub"
+    subdir.mkdir(exist_ok=True)
+    os.chmod(subdir, 0o700)
+    for p in subdir.iterdir():
+        if p.name not in tokens:
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
     if not quiet:
-        info(f"server config  -> {srv / 'config.json'}")
+        info(f"server config -> {srv / 'config.json'}")
         for u, r in result["clients"].items():
-            info(f"client '{u}'   -> {r['dir']}/{{clash.yaml,sing-box.json,links.txt}}")
+            info(f"client '{u}' -> {r['dir']}/{{clash.yaml,sing-box.json,links.txt}}")
     return result
+
+
+def sub_urls(cfg: dict, s: dict, user: str) -> list[str]:
+    if not truthy(cfg["SUB_ENABLED"]):
+        return []
+    tok = s["users"][user]["sub_token"]
+    urls = [f"http://{SELF_HOST}:{cfg['SUB_PORT']}/{tok}/clash.yaml"]
+    if cfg["SUB_HOSTNAME"]:
+        urls.append(f"https://{cfg['SUB_HOSTNAME']}/{tok}/clash.yaml")
+    return urls
 
 
 # ---------------------------------------------------------------------- docker
 
-def compose(cfg: dict, *args: str) -> None:
+ALL_PROFILES = ("cloudflare", "ddns", "sub")
+
+
+def _profiles(cfg: dict) -> list[str]:
+    p = []
+    if cfg["CF_TUNNEL_TOKEN"]:
+        p.append("cloudflare")
+    if cfg["DDNS_CF_API_TOKEN"]:
+        p.append("ddns")
+    if truthy(cfg["SUB_ENABLED"]):
+        p.append("sub")
+    return p
+
+
+def compose(cfg: dict, *args: str, profiles: list[str] | None = None, check: bool = True) -> int:
     if not shutil.which("docker"):
         die("docker is not installed - see https://docs.docker.com/engine/install/")
     env = dict(os.environ)
-    env["SINGBOX_IMAGE"] = cfg["SINGBOX_IMAGE"]
-    env["CLOUDFLARED_IMAGE"] = cfg["CLOUDFLARED_IMAGE"]
-    env["CF_TUNNEL_TOKEN"] = cfg["CF_TUNNEL_TOKEN"]
+    for k in ("SINGBOX_IMAGE", "CLOUDFLARED_IMAGE", "DDNS_IMAGE", "SUB_IMAGE", "SUB_PORT",
+              "CF_TUNNEL_TOKEN", "DDNS_CF_API_TOKEN", "SERVER_ADDRESS"):
+        env[k] = cfg[k]
     cmd = ["docker", "compose", "-f", str(ROOT / "docker-compose.yml"), "-p", "homeproxy"]
-    if cfg["CF_TUNNEL_TOKEN"]:
-        cmd += ["--profile", "cloudflare"]
-    subprocess.run(cmd + list(args), check=True, env=env, cwd=ROOT)
+    for p in (_profiles(cfg) if profiles is None else profiles):
+        cmd += ["--profile", p]
+    r = subprocess.run(cmd + list(args), env=env, cwd=ROOT)
+    if check and r.returncode != 0:
+        die(f"docker compose {' '.join(args)} failed")
+    return r.returncode
+
+
+def compose_up(cfg: dict, recreate: bool = False) -> None:
+    args = ["up", "-d", "--remove-orphans"] + (["--force-recreate"] if recreate else [])
+    compose(cfg, *args)
+    # stop optional services that were switched off in config.env
+    off = [p for p in ALL_PROFILES if p not in _profiles(cfg)]
+    svc = {"cloudflare": "cloudflared", "ddns": "ddns", "sub": "sub"}
+    if off:
+        compose(cfg, "rm", "-sf", *[svc[p] for p in off], profiles=list(ALL_PROFILES), check=False)
 
 
 def port_hopping(cfg: dict, enable: bool) -> None:
-    r = hop_range(cfg)
-    if not r or not truthy(cfg["HY2_ENABLED"]):
+    """Apply/remove the iptables redirect for Hysteria2 port hopping, tracking what's applied."""
+    want = hop_range(cfg) if enable else None
+    want_s = f"{want[0]}:{want[1]}:{cfg['HY2_PORT']}" if want else ""
+    have_s = HOP_STATE.read_text().strip() if HOP_STATE.exists() else ""
+    if want_s == have_s and not (enable and want and os.environ.get("CTL_HOP_FORCE")):
         return
-    script = ROOT / "scripts" / "port-hopping.sh"
-    args = [str(script), "on" if enable else "off", f"{r[0]}:{r[1]}", cfg["HY2_PORT"]]
-    if os.geteuid() != 0:
-        args = ["sudo"] + args
-    subprocess.run(args, check=True)
+    script = str(ROOT / "scripts" / "port-hopping.sh")
+    sudo = [] if os.geteuid() == 0 else ["sudo"]
+    if have_s and not want_s:
+        r = subprocess.run(sudo + [script, "off"])
+        if r.returncode != 0:
+            warn("could not remove the old port-hopping rules (run: sudo scripts/port-hopping.sh off)")
+            return
+        HOP_STATE.unlink(missing_ok=True)
+        return
+    if want:
+        r = subprocess.run(sudo + [script, "on", f"{want[0]}:{want[1]}", cfg["HY2_PORT"]])
+        if r.returncode != 0:
+            die("could not install the port-hopping iptables rules")
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        HOP_STATE.write_text(want_s + "\n")
 
 
 # --------------------------------------------------------------------- commands
 
 def cmd_init(args: list[str]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
     if not CONFIG_FILE.exists():
-        shutil.copyfile(ROOT / "config.env.example", CONFIG_FILE)
+        text = (ROOT / "config.env.example").read_text()
+        sni = secrets.choice(REALITY_TARGETS)
+        text = re.sub(r"(?m)^REALITY_SNI=.*$", f"REALITY_SNI={sni}", text)
+        CONFIG_FILE.write_text(text)
         os.chmod(CONFIG_FILE, 0o600)
-        info(f"created {CONFIG_FILE} - review it, then run ./ctl up")
+        info(f"created {CONFIG_FILE} (REALITY target: {sni}) - review it, then ./ctl up")
     cfg = load_config()
+    if not cfg["REALITY_SNI"]:
+        sni = secrets.choice(REALITY_TARGETS)
+        _set_config_value("REALITY_SNI", sni)
+        cfg["REALITY_SNI"] = sni
     force = "--force" in args
     if force and SECRETS_FILE.exists():
-        warn("regenerating ALL keys - every device will need the new profile")
+        warn("regenerating ALL keys - every device needs the new profile, and if you're\n"
+             "         connected to this server THROUGH the proxy you'll be cut off after restart.")
     ensure_secrets(cfg, force=force)
-    info(f"secrets in {STATE_DIR} (back this folder up; never commit it)")
+    info(f"secrets in {STATE_DIR} (back this folder + config.env up; never commit them)")
 
 
 def cmd_render(args: list[str]) -> None:
@@ -787,32 +1149,82 @@ def cmd_render(args: list[str]) -> None:
 
 
 def cmd_up(args: list[str]) -> None:
-    cfg = load_config()
-    if not CONFIG_FILE.exists():
+    if not CONFIG_FILE.exists() or not SECRETS_FILE.exists():
         cmd_init([])
-        cfg = load_config()
+    cfg = load_config()
     render(cfg)
-    compose(cfg, "up", "-d", "--remove-orphans")
+    compose_up(cfg)
     port_hopping(cfg, True)
-    info("server is up. Next: forward the ports on your router (see ./ctl ports), "
-         "then ./ctl show to get the client profile.")
+    info("server is up. Next: forward the ports on your router (./ctl ports), then\n"
+         "    ./ctl show --qr to get each device's profile.")
 
 
 def cmd_down(args: list[str]) -> None:
     cfg = load_config()
     port_hopping(cfg, False)
-    compose(cfg, "down")
+    compose(cfg, "down", profiles=list(ALL_PROFILES))
 
 
 def cmd_restart(args: list[str]) -> None:
     cfg = load_config()
     render(cfg, quiet=True)
-    compose(cfg, "up", "-d", "--force-recreate", "--remove-orphans")
+    compose_up(cfg, recreate=True)
+    port_hopping(cfg, True)
+    info("restarted - if keys, ports, SNI or users changed, re-import profiles on your devices")
+
+
+def cmd_update(args: list[str]) -> None:
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        subprocess.run(["git", "-C", str(ROOT), "pull", "--ff-only"], check=False)
+        os.execv(sys.executable, [sys.executable, str(ROOT / "ctl"), "_update2"])
+    cmd__update2(args)
+
+
+def cmd__update2(args: list[str]) -> None:
+    cfg = load_config()
+    render(cfg, quiet=True)
+    compose(cfg, "pull")
+    compose_up(cfg)
+    port_hopping(cfg, True)
+    info("updated. Client profiles only need re-importing if ./ctl said keys/ports changed.")
+
+
+def cmd_hop(args: list[str]) -> None:
+    """Re-apply the port-hopping redirect (used at boot by the systemd unit)."""
+    cfg = load_config()
+    if HOP_STATE.exists():
+        HOP_STATE.unlink()
     port_hopping(cfg, True)
 
 
+def cmd_boot_install(args: list[str]) -> None:
+    if os.geteuid() != 0:
+        die("run as root: sudo ./ctl boot-install")
+    unit = f"""[Unit]
+Description=homeproxy Hysteria2 port-hopping redirect
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=CTL_CONFIG={CONFIG_FILE} CTL_STATE={STATE_DIR} CTL_OUT={OUT_DIR}
+ExecStart={sys.executable} {ROOT / 'ctl'} hop
+ExecStop={ROOT / 'scripts' / 'port-hopping.sh'} off
+
+[Install]
+WantedBy=multi-user.target
+"""
+    Path("/etc/systemd/system/homeproxy-hop.service").write_text(unit)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "docker.service"], check=False)
+    subprocess.run(["systemctl", "enable", "homeproxy-hop.service"], check=True)
+    info("installed homeproxy-hop.service; Docker restarts the containers itself.\n"
+         "    Reboot once now and run ./ctl doctor while you can still reach the machine.")
+
+
 def cmd_logs(args: list[str]) -> None:
-    compose(load_config(), "logs", "--tail", "200", "-f", *args)
+    compose(load_config(), "logs", "--tail", "200", "-f", *args, check=False)
 
 
 def cmd_ports(args: list[str]) -> None:
@@ -823,16 +1235,15 @@ def cmd_ports(args: list[str]) -> None:
         print(f"  UDP {cfg['HY2_PORT']:<12} Hysteria2")
         r = hop_range(cfg)
         if r:
-            print(f"  UDP {r[0]}-{r[1]:<6} Hysteria2 port hopping")
+            print(f"  UDP {f'{r[0]}-{r[1]}':<12} Hysteria2 port hopping")
     if cfg["CF_HOSTNAME"]:
-        print(f"  (Cloudflare tunnel needs no port forwarding)")
+        print("  (the Cloudflare tunnel needs no port forwarding)")
     lan = _lan_ip()
     if lan:
         print(f"This machine's LAN IP looks like: {lan}")
 
 
 def _lan_ip() -> str | None:
-    import socket
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as so:
             so.connect(("10.255.255.255", 1))
@@ -844,33 +1255,43 @@ def _lan_ip() -> str | None:
 def cmd_show(args: list[str]) -> None:
     cfg = load_config()
     res = render(cfg, quiet=True)
-    want = args[0] if args else None
+    want = [a for a in args if not a.startswith("-")]
+    if want and want[0] not in res["clients"]:
+        die(f"no user {want[0]!r} (./ctl user list)")
     for u, r in res["clients"].items():
-        if want and u != want:
+        if want and u != want[0]:
             continue
         print(f"\n######## user: {u}")
-        print(f"Clash profile : {r['dir']}/clash.yaml")
+        print(f"Clash profile : {r['dir']}/clash.yaml   <- import this (recommended)")
         print(f"sing-box      : {r['dir']}/sing-box.json")
+        for url in r["subs"]:
+            print(f"Subscription  : {url}")
         for link in r["links"]:
             print(f"\n{link}")
             if shutil.which("qrencode") and "--qr" in args:
                 subprocess.run(["qrencode", "-t", "ansiutf8", link])
     if "--qr" in args and not shutil.which("qrencode"):
-        warn("install qrencode to print QR codes (apt install qrencode)")
+        warn("install qrencode to print QR codes (sudo apt install qrencode)")
+    if any(r["subs"] for r in res["clients"].values()):
+        print("\nSubscription URLs auto-update profiles (docs/CLIENTS.md#subscriptions). The\n"
+              f"{SELF_HOST} one only works while the app is connected (enable 'update through\n"
+              "proxy'). Treat them like passwords; ./ctl user rm revokes them.")
+    print("\nThe Hysteria2 link pins the server certificate; apps that can't pin it won't\n"
+          "connect with the bare link - import clash.yaml instead.")
 
 
 def cmd_user(args: list[str]) -> None:
-    if len(args) < 2 or args[0] not in ("add", "rm", "list"):
-        if args[:1] == ["list"]:
-            pass
-        else:
-            die("usage: ./ctl user add NAME | ./ctl user rm NAME | ./ctl user list")
+    usage = "usage: ./ctl user add NAME | ./ctl user rm NAME | ./ctl user list"
+    if not args or args[0] not in ("add", "rm", "list") or (args[0] != "list" and len(args) != 2):
+        die(usage)
     cfg = load_config()
     users = users_of(cfg)
     if args[0] == "list":
         print("\n".join(users))
         return
     name = args[1]
+    if not USER_RE.fullmatch(name):
+        die(f"invalid user name {name!r} (letters, digits, _ . - only, max 32)")
     if args[0] == "add":
         if name in users:
             die(f"{name} already exists")
@@ -878,52 +1299,96 @@ def cmd_user(args: list[str]) -> None:
     else:
         if name not in users:
             die(f"{name} not found")
+        if len(users) == 1:
+            die("can't remove the last user")
         users.remove(name)
-        s = load_secrets()
-        s["users"].pop(name, None)
-        save_secrets(s)
     _set_config_value("USERS", ",".join(users))
+    cfg["USERS"] = ",".join(users)
+    ensure_secrets(cfg)  # issues / destroys credentials immediately
     info(f"USERS={','.join(users)} - run ./ctl restart to apply")
 
 
 def _set_config_value(key: str, value: str) -> None:
     if not CONFIG_FILE.exists():
         shutil.copyfile(ROOT / "config.env.example", CONFIG_FILE)
-    lines = CONFIG_FILE.read_text().splitlines()
-    for i, l in enumerate(lines):
+    os.chmod(CONFIG_FILE, 0o600)
+    out, done = [], False
+    for l in CONFIG_FILE.read_text().splitlines():
         if re.match(rf"^\s*{key}\s*=", l):
-            lines[i] = f"{key}={value}"
-            break
-    else:
-        lines.append(f"{key}={value}")
-    CONFIG_FILE.write_text("\n".join(lines) + "\n")
+            if not done:
+                out.append(f"{key}={value}")
+                done = True
+            continue  # drop duplicate definitions so the file has exactly one
+        out.append(l)
+    if not done:
+        out.append(f"{key}={value}")
+    CONFIG_FILE.write_text("\n".join(out) + "\n")
+
+
+def _resolve4(host: str) -> set[str]:
+    try:
+        return {a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET)}
+    except OSError:
+        return set()
 
 
 def cmd_doctor(args: list[str]) -> None:
     cfg = load_config()
-    ok = True
+    fails = 0
 
-    def check(cond: bool, good: str, bad: str) -> None:
-        nonlocal ok
-        print(("  [ok]   " + good) if cond else ("  [FAIL] " + bad))
-        ok &= cond
+    def check(cond: bool, good: str, bad: str, soft: bool = False) -> None:
+        nonlocal fails
+        if cond:
+            print("  [ok]   " + good)
+        else:
+            print(("  [warn] " if soft else "  [FAIL] ") + bad)
+            fails += 0 if soft else 1
 
     print("Host:")
-    check(bool(shutil.which("docker")), "docker installed", "docker not installed")
     check(bool(shutil.which("openssl")), "openssl installed", "openssl not installed")
+    has_docker = bool(shutil.which("docker"))
+    check(has_docker, "docker installed", "docker not installed (https://docs.docker.com/engine/install/)")
+    if has_docker:
+        r = subprocess.run(["docker", "compose", "version"], capture_output=True)
+        check(r.returncode == 0, "docker compose plugin present",
+              "`docker compose` missing - install the docker-compose-plugin package")
+        r = subprocess.run(["docker", "info"], capture_output=True)
+        check(r.returncode == 0, "docker daemon reachable",
+              "can't talk to docker - is it running, and are you in the docker group?")
     check(SECRETS_FILE.exists(), "secrets generated", "no secrets: run ./ctl init")
+
+    print("Address:")
     pub = detect_public_ip()
-    check(pub is not None, f"public IP {pub}", "could not determine public IP")
-    if pub and cfg["SERVER_ADDRESS"] and _is_ip(cfg["SERVER_ADDRESS"]):
-        check(cfg["SERVER_ADDRESS"] == pub, "SERVER_ADDRESS matches public IP",
-              f"SERVER_ADDRESS={cfg['SERVER_ADDRESS']} but public IP is {pub} "
-              "(IP changed? update it or use a DDNS hostname)")
+    check(pub is not None, f"public IPv4 is {pub}", "could not determine public IP")
+    addr = cfg["SERVER_ADDRESS"]
     if pub:
         check(not is_cgnat(pub), "not behind CGNAT", "CGNAT detected - use the Cloudflare tunnel")
+    if addr and not _is_ip(addr):
+        ips = _resolve4(addr)
+        check(bool(ips), f"{addr} resolves to {', '.join(sorted(ips))}", f"{addr} does not resolve")
+        if pub and ips:
+            check(pub in ips, f"{addr} points at this server",
+                  f"{addr} does not point at your public IP {pub} (DDNS not updating?)")
+    elif addr and pub:
+        check(addr == pub, "SERVER_ADDRESS matches public IP",
+              f"SERVER_ADDRESS={addr} but your public IP is now {pub}: update it, ./ctl restart, re-import")
+    else:
+        check(False, "", "SERVER_ADDRESS is empty: profiles contain a raw IP that can change - "
+              "set up a hostname + DDNS (docs/NETWORK.md)", soft=True)
+        baked = set()
+        for f in (OUT_DIR / "clients").glob("*/clash.yaml"):
+            m = re.search(r'name: "Home-REALITY"\s+type: "vless"\s+server: "([^"]+)"', f.read_text())
+            if m:
+                baked.add(m.group(1))
+        if pub and baked:
+            check(baked == {pub}, "profiles contain the current public IP",
+                  f"profiles point at {', '.join(baked)} but your IP is now {pub}: ./ctl restart and re-import")
 
     print("REALITY target:")
     sni = cfg["REALITY_SNI"]
-    if shutil.which("openssl"):
+    check(not RISKY_SNI.search(sni), f"{sni} is not on Xray's high-risk list",
+          f"{sni} is a target Xray warns increases the block risk - pick another", soft=True)
+    try:
         r = subprocess.run(
             ["openssl", "s_client", "-connect", f"{sni}:{cfg['REALITY_HANDSHAKE_PORT']}",
              "-servername", sni, "-tls1_3", "-alpn", "h2"],
@@ -931,42 +1396,64 @@ def cmd_doctor(args: list[str]) -> None:
         txt = r.stdout.decode(errors="replace")
         check("TLSv1.3" in txt, f"{sni} speaks TLS 1.3", f"{sni} did not negotiate TLS 1.3 - pick another REALITY_SNI")
         check("ALPN protocol: h2" in txt, f"{sni} supports HTTP/2", f"{sni} lacks HTTP/2 - pick another REALITY_SNI")
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        check(False, "", f"could not reach {sni}:443 from this server")
+    try:
+        req = urllib.request.Request(f"https://{sni}/", method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            server_hdr = resp.headers.get("server", "")
+    except urllib.error.HTTPError as e:
+        server_hdr = e.headers.get("server", "")
+    except Exception:
+        server_hdr = ""
+    check("cloudflare" not in server_hdr.lower(), f"{sni} is not behind Cloudflare",
+          f"{sni} is served by Cloudflare - a REALITY target on Cloudflare can be abused/detected; pick another")
 
-    print("Listening sockets (on this host):")
+    print("Running server (informational until ./ctl up):")
     if shutil.which("ss"):
         tcp = subprocess.run(["ss", "-Hltn"], capture_output=True, text=True).stdout
         udp = subprocess.run(["ss", "-Hlun"], capture_output=True, text=True).stdout
         check(re.search(rf":{cfg['REALITY_PORT']}\b", tcp) is not None,
-              f"TCP {cfg['REALITY_PORT']} listening", f"nothing on TCP {cfg['REALITY_PORT']} (is ./ctl up running?)")
+              f"TCP {cfg['REALITY_PORT']} listening", f"nothing on TCP {cfg['REALITY_PORT']} (run ./ctl up)", soft=True)
         if truthy(cfg["HY2_ENABLED"]):
             check(re.search(rf":{cfg['HY2_PORT']}\b", udp) is not None,
-                  f"UDP {cfg['HY2_PORT']} listening", f"nothing on UDP {cfg['HY2_PORT']}")
+                  f"UDP {cfg['HY2_PORT']} listening", f"nothing on UDP {cfg['HY2_PORT']} (run ./ctl up)", soft=True)
+    if hop_range(cfg):
+        check(HOP_STATE.exists(), "port-hopping redirect applied",
+              "port hopping configured but not applied (./ctl up, sudo ./ctl boot-install)", soft=True)
     print()
     print("Router port forwarding can't be verified from inside your network. From a phone on")
-    print("mobile data (not your Wi-Fi), import the profile and check the node turns green, or use")
-    print(f"an online TCP port checker against {pub or 'your public IP'}:{cfg['REALITY_PORT']}.")
-    sys.exit(0 if ok else 1)
+    print("mobile data (not your Wi-Fi) import the profile and check a node connects, or use an")
+    print(f"online TCP port checker against {pub or 'your public IP'}:{cfg['REALITY_PORT']}. From China,")
+    print("https://www.itdog.cn/tcping/ tests whether Chinese networks can reach that port.")
+    sys.exit(1 if fails else 0)
 
 
 COMMANDS = {
-    "init": (cmd_init, "create config.env + generate keys (--force to rotate every key)"),
-    "render": (cmd_render, "write server + client configs into ./out"),
+    "init": (cmd_init, "create config.env + generate keys (--force rotates every key)"),
     "up": (cmd_up, "render configs and start the server (docker compose)"),
-    "down": (cmd_down, "stop the server"),
-    "restart": (cmd_restart, "re-render and restart (after editing config.env / users)"),
-    "logs": (cmd_logs, "follow server logs"),
     "show": (cmd_show, "print client profile paths + share links ([user] [--qr])"),
     "ports": (cmd_ports, "list the router port forwards you need"),
-    "user": (cmd_user, "user add NAME | user rm NAME | user list"),
     "doctor": (cmd_doctor, "diagnose common setup problems"),
+    "restart": (cmd_restart, "re-render and restart (after editing config.env / users)"),
+    "user": (cmd_user, "user add NAME | user rm NAME | user list"),
+    "update": (cmd_update, "git pull + pull new images + restart"),
+    "logs": (cmd_logs, "follow server logs"),
+    "down": (cmd_down, "stop the server"),
+    "render": (cmd_render, "only write server + client configs into ./out"),
+    "boot-install": (cmd_boot_install, "(root) restore port hopping at boot via systemd"),
+    "hop": (cmd_hop, "re-apply the port-hopping redirect"),
+    "_update2": (cmd__update2, None),
 }
 
 
 def main(argv: list[str]) -> None:
+    os.umask(0o077)
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip().split("\n\n")[0] + "\n\nCommands:")
         for name, (_, desc) in COMMANDS.items():
-            print(f"  {name:<9} {desc}")
+            if desc:
+                print(f"  {name:<13} {desc}")
         return
     cmd = COMMANDS.get(argv[0])
     if not cmd:

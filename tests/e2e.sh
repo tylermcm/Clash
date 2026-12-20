@@ -1,22 +1,32 @@
 #!/usr/bin/env bash
-# End-to-end test: real sing-box server + real mihomo and sing-box clients on localhost.
-# Pushes HTTP traffic through every protocol and checks it arrives.
-# usage: SINGBOX=/path/sing-box MIHOMO=/path/mihomo tests/e2e.sh
+# End-to-end test: real sing-box server + real mihomo and sing-box clients on this machine.
+#   SINGBOX=/path/sing-box MIHOMO=/path/mihomo tests/e2e.sh
+#   HY2_OBFS=true SINGBOX=... MIHOMO=... tests/e2e.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SINGBOX=${SINGBOX:-sing-box}; MIHOMO=${MIHOMO:-mihomo}
 T=$PWD/tests/.tmp/e2e; rm -rf "$T"; mkdir -p "$T"
-export CTL_CONFIG=$T/config.env CTL_STATE=$T/state CTL_OUT=$T/out
+export CTL_CONFIG=$T/config.env CTL_STATE=$T/state CTL_OUT=$T/out CTL_QUIET_ENV=1
 pids=(); cleanup() { kill "${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }; trap cleanup EXIT
-fail() { echo "FAIL: $*"; for f in "$T"/*.log; do echo "--- $f"; tail -20 "$f"; done; exit 1; }
+fail() { echo "FAIL: $*"; for f in "$T"/*.log; do echo "--- $f"; tail -15 "$f"; done; exit 1; }
+pass=0; ok() { echo "ok  $*"; pass=$((pass+1)); }
+MIX=27890; CTRL=127.0.0.1:9090
+pcurl() { curl -sf --noproxy '' --max-time "${2:-10}" -x "socks5h://127.0.0.1:$MIX" "$1"; }
+bg() { "$@" & pids+=($!); }
 
-# fake "REALITY target": a local TLS 1.3 + h2 server standing in for www.microsoft.com
+# Clients send loopback traffic DIRECT, so the destination must be a non-loopback address.
+DEST=${DEST_IP:-$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
+[ -n "$DEST" ] || DEST=$(hostname -I | awk '{print $1}')
+[ -n "$DEST" ] || { echo "no non-loopback IPv4 address to test with"; exit 1; }
+URL=http://$DEST:28080/
+
+# fake REALITY target (stands in for www.<big-site>.com): TLS 1.3 + h2
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
-  -keyout "$T/t.key" -out "$T/t.crt" -subj /CN=localhost 2>/dev/null
-openssl s_server -accept 127.0.0.1:28443 -cert "$T/t.crt" -key "$T/t.key" -tls1_3 -alpn h2 -www -quiet >"$T/target.log" 2>&1 & pids+=($!)
-# destination web server
+  -keyout "$T/t.key" -out "$T/t.crt" -subj /CN=target.example.com 2>/dev/null
+bg openssl s_server -accept 127.0.0.1:28443 -cert "$T/t.crt" -key "$T/t.key" -tls1_3 -alpn h2 -www -quiet >"$T/target.log" 2>&1
 mkdir -p "$T/www"; echo "hello-through-proxy" > "$T/www/index.html"
-python3 -m http.server 28080 --bind 0.0.0.0 -d "$T/www" >"$T/www.log" 2>&1 & pids+=($!)
+bg python3 -m http.server 28080 --bind 0.0.0.0 -d "$T/www" >"$T/www.log" 2>&1
+bg python3 tests/udp_echo.py 28053
 
 cat > "$CTL_CONFIG" <<CFG
 SERVER_ADDRESS=127.0.0.1
@@ -27,71 +37,125 @@ REALITY_HANDSHAKE_PORT=28443
 HY2_PORT=24443
 HY2_OBFS=${HY2_OBFS:-false}
 HY2_MASQUERADE=
+HY2_UP_MBPS=${HY2_UP_MBPS:-}
 ALLOW_LAN_ACCESS=true
-CLIENT_MIXED_PORT=27890
+SERVER_SELF_PORTS=28080
+SUB_PORT=28082
+SERVER_BLOCK_CN=false
+CLIENT_MIXED_PORT=$MIX
 LOG_LEVEL=info
 CFG
+chmod 600 "$CTL_CONFIG"
 ./ctl init >/dev/null
 ./ctl render --test >/dev/null
-"$SINGBOX" check -c "$CTL_OUT/server/config.json" || fail "server config invalid"
-"$SINGBOX" run -c "$CTL_OUT/server/config.json" >"$T/server.log" 2>&1 & pids+=($!); srv=$!
-sleep 1.5
+bg python3 -I scripts/subserver.py "$CTL_OUT/sub" 127.0.0.1 28082 2>"$T/sub.log"
+tok() { python3 -c "import json,sys;print(json.load(open('$CTL_STATE/secrets.json'))['users'][sys.argv[1]]['sub_token'])" "$1"; }
+BOBTOK=$(tok bob)
+srv=
+start_server() {
+  "$SINGBOX" check -c "$CTL_OUT/server/config.json" || fail "server config invalid"
+  "$SINGBOX" run -c "$CTL_OUT/server/config.json" >>"$T/server.log" 2>&1 & srv=$!; pids+=($srv); sleep 1.5
+}
+stop_server() { kill "$srv"; wait "$srv" 2>/dev/null || true; }
+start_server
 
-# Clients send loopback traffic DIRECT, so use a non-loopback address as the destination.
-DEST=${DEST_IP:-$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
-[ -n "$DEST" ] || DEST=$(hostname -I | awk '{print $1}')
-URL=http://$DEST:28080/
-pass=0
-# --- mihomo client: switch the selector to each node in turn
-"$MIHOMO" -f "$CTL_OUT/clients/alice/clash.yaml" -d "$T/mihomo" >"$T/mihomo.log" 2>&1 & pids+=($!)
+# ---------------------------------------------------------------- mihomo client
+SECRET=$(sed -n 's/^secret: "\(.*\)"$/\1/p' "$CTL_OUT/clients/alice/clash.yaml")
+[ -n "$SECRET" ] || fail "no controller secret in profile"
+grep -q 'support-x25519mlkem768: true' "$CTL_OUT/clients/alice/clash.yaml" || fail "ML-KEM not enabled"
+bg "$MIHOMO" -f "$CTL_OUT/clients/alice/clash.yaml" -d "$T/mihomo" >"$T/mihomo.log" 2>&1; mh=$!
 sleep 2
+code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X PUT "$CTRL/proxies/Proxy" -d '{"name":"DIRECT"}')
+[ "$code" = 401 ] || fail "controller accepted a request without the secret (HTTP $code)"
+ok "control API requires the secret"
 for node in Home-REALITY Home-Hysteria2; do
-  curl -sf -X PUT 127.0.0.1:9090/proxies/Proxy -d "{\"name\":\"$node\"}" || fail "select $node"
-  out=$(curl -sf --max-time 10 -x socks5h://127.0.0.1:27890 "$URL") || fail "mihomo via $node"
-  [ "$out" = hello-through-proxy ] || fail "mihomo via $node: bad body"
-  echo "ok  mihomo   -> $node"; pass=$((pass+1))
+  curl -sf --noproxy '*' -H "Authorization: Bearer $SECRET" -X PUT "$CTRL/proxies/Proxy" -d "{\"name\":\"$node\"}" || fail "select $node"
+  [ "$(pcurl "$URL")" = hello-through-proxy ] || fail "mihomo TCP via $node"
+  [ "$(python3 tests/udp_probe.py $MIX "$DEST:28053")" = OK ] || fail "mihomo UDP via $node"
+  ok "mihomo   -> $node (TCP + UDP)"
 done
-kill "${pids[-1]}"; unset 'pids[-1]'; sleep 0.5
+[ "$(pcurl "http://server.home.arpa:28080/")" = hello-through-proxy ] || fail "server.home.arpa self access"
+ok "server.home.arpa:<SERVER_SELF_PORTS> reaches the server itself"
+if pcurl "http://server.home.arpa:28443/" 5 >/dev/null; then fail "server.home.arpa reached a port not in SERVER_SELF_PORTS"; fi
+ok "server.home.arpa other ports refused"
+SUB=http://server.home.arpa:28082
+pcurl "$SUB/$(tok alice)/clash.yaml" | cmp -s - "$CTL_OUT/clients/alice/clash.yaml" || fail "subscription content mismatch"
+ok "subscription URL serves the profile through the proxy"
+for bad in "/$(tok alice)/" "/$(tok alice)/../state" "/AAAAAAAAAAAAAAAAAAAAAAAA/clash.yaml" "/"; do
+  if pcurl "$SUB$bad" 5 >/dev/null; then fail "subscription server served $bad"; fi
+done
+ok "subscription server refuses listings / wrong tokens"
+kill $mh; wait $mh 2>/dev/null || true; sleep 0.5
 
-# --- sing-box client (bob): selector via clash api is not enabled, so render one per node
-for node in Home-REALITY Home-Hysteria2; do
-  python3 - "$CTL_OUT/clients/bob/sing-box.json" "$node" "$T/sb-$node.json" <<'PY'
+# -------------------------------------------------------------- sing-box client
+sbconf() { # user node out [mutation]
+  python3 - "$CTL_OUT/clients/$1/sing-box.json" "$2" "$3" "${4:-}" <<'PY'
 import json,sys
 c=json.load(open(sys.argv[1])); c["outbounds"][0]["default"]=sys.argv[2]
+if sys.argv[4]=="baduuid":
+    for o in c["outbounds"]:
+        if o["tag"]=="Home-REALITY": o["uuid"]="00000000-0000-4000-8000-000000000000"
 json.dump(c,open(sys.argv[3],"w"))
 PY
-  "$SINGBOX" run -c "$T/sb-$node.json" >"$T/sbclient-$node.log" 2>&1 & pids+=($!)
-  sleep 1.5
-  out=$(curl -sf --max-time 10 -x socks5h://127.0.0.1:27890 "$URL") || fail "sing-box via $node"
-  [ "$out" = hello-through-proxy ] || fail "sing-box via $node: bad body"
-  echo "ok  sing-box -> $node"; pass=$((pass+1))
-  kill "${pids[-1]}"; unset 'pids[-1]'; sleep 0.5
+}
+run_sb() { "$SINGBOX" run -c "$1" >"$T/sb-$(basename "$1").log" 2>&1 & sb=$!; pids+=($sb); sleep 1.5; }
+for node in Home-REALITY Home-Hysteria2; do
+  sbconf bob $node "$T/bob-$node.json"; run_sb "$T/bob-$node.json"
+  [ "$(pcurl "$URL")" = hello-through-proxy ] || fail "sing-box via $node"
+  ok "sing-box -> $node"
+  kill $sb; wait $sb 2>/dev/null || true
 done
 
-# --- negative: wrong REALITY key must NOT get through (server falls back to the target site)
-python3 - "$CTL_OUT/clients/bob/sing-box.json" "$T/sb-bad.json" <<'PY'
+sbconf bob Home-REALITY "$T/bad.json" baduuid; run_sb "$T/bad.json"
+if pcurl "$URL" 6 >/dev/null; then fail "unknown UUID was accepted"; fi
+ok "unknown user rejected"; kill $sb; wait $sb 2>/dev/null || true
+
+cn=$(openssl s_client -connect 127.0.0.1:24443 -servername localhost </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null || true)
+echo "$cn" | grep -q "target.example.com" || fail "REALITY probe did not see target cert ($cn)"
+ok "active probe sees the impersonated site's certificate"
+
+# control: with the server down nothing may get through (proves we tested the real path)
+sbconf alice Home-REALITY "$T/alice.json"; run_sb "$T/alice.json"; stop_server
+if pcurl "$URL" 6 >/dev/null; then fail "traffic bypassed the server"; fi
+ok "control: nothing gets through with the server down"
+kill $sb; wait $sb 2>/dev/null || true
+
+# ------------------------------------------------------------------- revocation
+./ctl user rm bob >/dev/null; ./ctl render --test >/dev/null; start_server
+run_sb "$T/bob-Home-REALITY.json"
+if pcurl "$URL" 6 >/dev/null; then fail "removed user bob still connects"; fi
+kill $sb; wait $sb 2>/dev/null || true
+run_sb "$T/alice.json"
+[ "$(pcurl "$URL")" = hello-through-proxy ] || fail "alice broken after removing bob"
+[ -d "$CTL_OUT/sub/$BOBTOK" ] && fail "removed user's subscription still published"
+ok "removed user loses access + subscription, others unaffected"
+kill $sb; wait $sb 2>/dev/null || true
+
+# ------------------------------------------------------------- LAN protection
+sed -i 's/^ALLOW_LAN_ACCESS=.*/ALLOW_LAN_ACCESS=false/' "$CTL_CONFIG"
+./ctl render --test >/dev/null; stop_server; start_server
+run_sb "$T/alice.json"
+if pcurl "$URL" 6 >/dev/null; then fail "proxy reached this host's own address $DEST"; fi
+ok "ALLOW_LAN_ACCESS=false: host's own address refused (TCP)"
+kill $sb; wait $sb 2>/dev/null || true
+bg "$MIHOMO" -f "$CTL_OUT/clients/alice/clash.yaml" -d "$T/mihomo" >"$T/mihomo2.log" 2>&1; mh=$!; sleep 2
+for node in Home-REALITY Home-Hysteria2; do
+  curl -sf --noproxy '*' -H "Authorization: Bearer $SECRET" -X PUT "$CTRL/proxies/Proxy" -d "{\"name\":\"$node\"}" || fail "select"
+  [ "$(python3 tests/udp_probe.py $MIX "$DEST:28053")" = FAIL ] || fail "UDP to own address allowed via $node"
+done
+ok "ALLOW_LAN_ACCESS=false: host's own address refused (UDP)"
+# Known limitation (documented): a UDP session is routed by its first destination only.
+# Record current behaviour so a sing-box change in either direction is noticed.
+python3 - "$CTL_OUT/server/config.json" "$T/udp-reuse.json" <<'PY'
 import json,sys
-c=json.load(open(sys.argv[1]))
-for o in c["outbounds"]:
-    if o["tag"]=="Home-REALITY": o["uuid"]="00000000-0000-4000-8000-000000000000"
-c["outbounds"][0]["default"]="Home-REALITY"
+c=json.load(open(sys.argv[1])); c["route"]={"rules":[{"ip_cidr":["127.0.0.0/8"],"action":"reject"}],"final":"direct"}
 json.dump(c,open(sys.argv[2],"w"))
 PY
-"$SINGBOX" run -c "$T/sb-bad.json" >"$T/sbclient-bad.log" 2>&1 & pids+=($!)
-sleep 1.5
-if curl -sf --max-time 6 -x socks5h://127.0.0.1:27890 "$URL" >/dev/null; then fail "unknown UUID was accepted"; fi
-echo "ok  unknown user rejected"; pass=$((pass+1))
+stop_server; "$SINGBOX" run -c "$T/udp-reuse.json" >>"$T/server.log" 2>&1 & srv=$!; pids+=($srv); sleep 1.5
+curl -sf --noproxy '*' -H "Authorization: Bearer $SECRET" -X PUT "$CTRL/proxies/Proxy" -d '{"name":"Home-REALITY"}' >/dev/null
+for _ in 1 2 3; do pcurl "$URL" 5 >/dev/null && break; sleep 1; done
+res=$(python3 tests/udp_probe.py $MIX "$DEST:28053" "127.0.0.1:28053" | tr '\n' ' ')
+echo "info: UDP session reuse to a blocked address: $([ "$res" = "OK OK " ] && echo "possible (known limitation)" || echo "blocked ($res)")"
+kill $mh; wait $mh 2>/dev/null || true
 
-# --- control: stop the server; the good client must now fail
-kill "${pids[-1]}"; unset 'pids[-1]'
-"$SINGBOX" run -c "$T/sb-Home-REALITY.json" >"$T/sbclient-ctl.log" 2>&1 & pids+=($!)
-kill $srv; sleep 1.5
-if curl -sf --max-time 6 -x socks5h://127.0.0.1:27890 "$URL" >/dev/null; then fail "traffic bypassed the server"; fi
-echo "ok  control: nothing gets through with the server down"; pass=$((pass+1))
-"$SINGBOX" run -c "$CTL_OUT/server/config.json" >>"$T/server.log" 2>&1 & pids+=($!); sleep 1.5
-
-# --- probe: a plain TLS client hitting the REALITY port must see the target's certificate
-cn=$(openssl s_client -connect 127.0.0.1:24443 -servername localhost </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null || true)
-echo "$cn" | grep -q "CN *= *localhost" || fail "REALITY probe did not see target cert ($cn)"
-echo "ok  active probe sees the impersonated site's certificate"; pass=$((pass+1))
 echo "ALL $pass CHECKS PASSED"

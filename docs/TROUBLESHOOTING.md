@@ -2,37 +2,52 @@
 
 Start with `./ctl doctor` and `./ctl logs` on the server.
 
-**Nothing connects (all nodes time out / red)**
-1. Is it running? `docker ps` should show `homeproxy-sing-box`.
-2. Test from a phone on mobile data, not your home Wi-Fi. Many routers don't
-   support hairpin NAT, so connecting to your own public IP from inside fails.
-3. Port forward correct? Use an online port checker for TCP 443 on your public IP.
+## Diagnosing from China
+
+| US-side port checker on `ip:443` | [itdog.cn tcping](https://www.itdog.cn/tcping/) from China | Node in the app | Meaning → fix |
+|---|---|---|---|
+| closed | closed | dead | Server or port forward problem: check `docker ps`, router, CGNAT |
+| open | **closed (most nodes)** | dead | **Your IP is blocked**: use the Cloudflare node; get a new IP from your ISP (with DDNS, profiles keep working) |
+| open | open | REALITY dead, Hysteria2 works | REALITY target or fingerprint flagged: change `REALITY_SNI` |
+| open | open | Hysteria2 dead, REALITY works | UDP throttled: `HY2_PORT_HOP_RANGE`, `HY2_OBFS=true` |
+| open | open | everything slow in the evening | Normal China→US peak congestion. Use Hysteria2 with `HY2_UP_MBPS` set |
+
+Test on both home broadband and mobile data. China Telecom, Unicom and Mobile behave
+differently, and a block on one doesn't mean all.
+
+## Nothing connects
+
+1. `docker ps` should show `homeproxy-sing-box`.
+2. Test from a phone on mobile data, not your home Wi-Fi. Many routers don't do hairpin
+   NAT, so connecting to your own public IP from inside the house fails.
+3. Port forward: use an online TCP port checker for your public IP and port 443.
    UDP can't be checked that way; test Hysteria2 with the app itself.
-4. CGNAT? See [NETWORK.md](NETWORK.md#2-check-youre-not-behind-cgnat).
-5. Did your public IP change? `./ctl doctor` warns about it.
+4. CGNAT? See [NETWORK.md](NETWORK.md#2-cgnat-check).
+5. IP changed? `./ctl doctor` compares your profiles, DNS and current IP.
 
-**Works in the US / from mobile data, not from China**
-* REALITY dead, Hysteria2 works: the SNI may be flagged. Change `REALITY_SNI`
-  (try `www.apple.com`, `www.amazon.com`, `addons.mozilla.org`, `www.nvidia.com`). Check it
-  with `./ctl doctor`, then `./ctl restart` and re-import.
-* Hysteria2 dead or very slow, REALITY works: UDP is being throttled. Enable
-  `HY2_PORT_HOP_RANGE` and/or `HY2_OBFS=true`.
-* Both dead: your IP may be blocked. Wait a few hours (blocks around sensitive dates
-  are often temporary). Otherwise get a new IP from your ISP, or use the Cloudflare tunnel.
-  Using a residential IP that only you use makes this much less likely than with commercial VPNs.
+## Picking a new REALITY target
 
-**Connects but slow**
-* Use the node that's fastest for you (Hysteria2 is usually best for downloads and
-  video, REALITY for latency-sensitive browsing). Pick it in the `Proxy` group.
-* Check your home upload speed. That's your ceiling.
-* Evening hours (8pm–midnight Beijing time) are congested on China→US links, which
-  affects every VPN.
+* Use a big **foreign** site that is **not blocked** in China, speaks **TLS 1.3 + HTTP/2**,
+  and is **not on Cloudflare**.
+* Avoid apple, icloud and microsoft (Xray warns these raise block risk) and anything `.cn`.
+* The list in `ctl` (`REALITY_TARGETS`) is a starting point. `./ctl doctor` checks
+  TLS 1.3, h2 and Cloudflare.
+* Check the site isn't blocked from China with an itdog/chinaz website test. Then
+  `./ctl restart`, and devices refresh via subscription.
 
-**Chinese apps/sites broke**
-Keep the client in **Rule** mode, not Global. Chinese sites should go direct.
+## Connects but slow
 
-**Rule data download fails on first launch**
-Switch to Global mode briefly, update the geo data or restart the app, then switch back to Rule.
+* Set `HY2_UP_MBPS` (and `HY2_DOWN_MBPS`) from a speed test, then select `Home-Hysteria2`.
+  Brutal mode makes the biggest difference on bad links. Don't overstate the number:
+  that causes congestion.
+* Your home upload speed is the ceiling.
+* REALITY is often better for latency-sensitive browsing, Hysteria2 for video and downloads.
 
-**"The app says the profile is invalid"**
-Your client's core is too old. Update it. The profile targets current mihomo (≥ 1.19).
+## Chinese apps or sites broke
+
+Keep the client in **Rule** mode. In Global mode the server refuses Chinese destinations
+(`SERVER_BLOCK_CN`), which is deliberate.
+
+## The app says the profile is invalid
+
+Update the app. Profiles target a current mihomo core (≥ 1.19.x) / sing-box ≥ 1.12.
