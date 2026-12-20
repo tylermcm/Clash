@@ -1,0 +1,34 @@
+# Managed by ./ctl - run `./ctl up` rather than `docker compose up` directly,
+# so configs are rendered first and the right profiles/images are used.
+services:
+  sing-box:
+    image: ${SINGBOX_IMAGE:-ghcr.io/sagernet/sing-box:v1.14.10}
+    container_name: homeproxy-sing-box
+    restart: unless-stopped
+    # host networking: needed for UDP (Hysteria2) performance, IPv6, and port hopping
+    network_mode: host
+    volumes:
+      - ./out/server:/etc/sing-box:ro
+      - sing-box-data:/var/lib/sing-box
+    command: ["-D", "/var/lib/sing-box", "-C", "/etc/sing-box", "run"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Optional: Cloudflare Tunnel fallback (enabled when CF_TUNNEL_TOKEN is set).
+  cloudflared:
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    container_name: homeproxy-cloudflared
+    profiles: ["cloudflare"]
+    restart: unless-stopped
+    network_mode: host
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
+    depends_on: [sing-box]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  sing-box-data:

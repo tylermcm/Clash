@@ -1,0 +1,6 @@
+# secrets & generated output - NEVER commit
+config.env
+state/
+out/
+__pycache__/
+tests/.tmp/
