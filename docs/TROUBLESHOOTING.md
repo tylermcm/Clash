@@ -37,7 +37,9 @@ differently, and a block on one doesn't mean all.
 
 ## Connects but slow
 
-* Set `HY2_UP_MBPS` (and `HY2_DOWN_MBPS`) from a speed test, then select `Home-Hysteria2`.
+* Set `HY2_UP_MBPS` to about 90% of your home upload speed, which is your download speed
+  in China. Then select `Home-Hysteria2`. Optionally set `HY2_CLIENT_UP_MBPS` to about
+  80% of your upload speed *in China*; never more.
   Brutal mode makes the biggest difference on bad links. Don't overstate the number:
   that causes congestion.
 * Your home upload speed is the ceiling.
@@ -45,9 +47,10 @@ differently, and a block on one doesn't mean all.
 
 ## Chinese apps or sites broke
 
-Keep the client in **Rule** mode. In Global mode the server refuses Chinese destinations
-(`SERVER_BLOCK_CN`), which is deliberate.
+Keep the client in **Rule** mode. If `GLOBAL` (or the `Proxy` group in Global mode)
+points at one of your nodes, Chinese sites fail. The server refuses Chinese destinations
+on purpose (`SERVER_BLOCK_CN`).
 
 ## The app says the profile is invalid
 
-Update the app. Profiles target a current mihomo core (≥ 1.19.x) / sing-box ≥ 1.12.
+Update the app. Profiles target a current mihomo core (≥ 1.19.x) / sing-box ≥ 1.14.

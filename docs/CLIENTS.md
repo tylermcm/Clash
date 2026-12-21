@@ -14,8 +14,8 @@ sing-box apps use `sing-box.json`. All are free unless marked otherwise.
 | iPhone / iPad | **sing-box MT**: the official sing-box app. Install it from the link on sing-box.sagernet.org → Clients → Apple, **not** by searching, because look-alikes such as "sing-box VT" exist | import `sing-box.json` |
 | iPhone / iPad | Stash (paid, `apps.apple.com/app/id1596063349`) or Shadowrocket (paid) | `clash.yaml` in Stash; QR codes in Shadowrocket |
 
-The profiles target a current mihomo core (≥ 1.19). If an app says the profile is
-invalid, update the app.
+The profiles target a current mihomo core (≥ 1.19) and sing-box ≥ 1.14. If an app
+says the profile is invalid, update the app.
 
 ## Getting the apps while you're in China
 
@@ -58,12 +58,17 @@ the old settings can't fetch the new ones through a server that no longer accept
   it (games, some chat apps, `git`). In Clash Verge Rev that's Settings → TUN. Mobile apps
   use VPN mode, which is TUN.
 * Keep the mode on **Rule**. Chinese sites go direct, which is fast and keeps Taobao,
-  Alipay and Bilibili working. Everything else goes through your server. In **Global** mode
-  Chinese sites fail, because the server refuses to connect back into China.
+  Alipay and Bilibili working. Everything else goes through your server.
+  * In **Global** mode everything uses the `GLOBAL` group, which defaults to DIRECT, so
+    blocked sites stop working.
+  * If you set `GLOBAL` to `Proxy`, Chinese sites fail instead, because the server refuses
+    to connect back into China.
 * The `Proxy` group defaults to `Auto`.
   * In Clash apps, `Auto` uses REALITY while it's healthy, then Hysteria2, then Cloudflare.
   * The sing-box profile instead picks whichever is fastest.
   * Either way, you can pin one node in the `Proxy` group.
-* Rule lists download through your server on first start. Until they arrive (a few
-  seconds), everything goes through the proxy.
+* On first start, Clash apps download the rule lists through your server. Until they
+  arrive (a few seconds), everything goes through the proxy.
+* The sing-box app downloads them directly from jsDelivr's China edge, and must succeed
+  once before it starts.
 * Keep your phone's clock on automatic. REALITY rejects clocks more than 2 minutes off.

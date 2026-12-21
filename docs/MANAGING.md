@@ -7,11 +7,16 @@ these before you leave, or while things still work.
 
 The server lets proxy users reach its own ports listed in `SERVER_SELF_PORTS` (default
 `22`) as `server.home.arpa`. That works even when SSH to your home IP is blocked or not
-forwarded. With the Clash app running on your laptop:
+forwarded. With the Clash app running on your laptop, use the app's local proxy port:
+
+* **Clash Verge Rev: 7897** by default (it ignores the profile's port; see Settings → Port Config)
+* FlClash, Clash Meta for Android, plain mihomo with the generated profile: **7890**
+
+The examples use 7897; change it to match your app.
 
 ```bash
 # macOS / Linux (OpenBSD netcat; on Linux: apt install netcat-openbsd)
-ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:7890 %h %p' you@server.home.arpa
+ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:7897 %h %p' you@server.home.arpa
 ```
 
 Put it in `~/.ssh/config` to make it permanent:
@@ -20,12 +25,12 @@ Put it in `~/.ssh/config` to make it permanent:
 Host home
   HostName server.home.arpa
   User you
-  ProxyCommand nc -X 5 -x 127.0.0.1:7890 %h %p
+  ProxyCommand nc -X 5 -x 127.0.0.1:7897 %h %p
 ```
 
 On Windows, use the OpenSSH that ships with Windows plus `ncat` from Nmap
-(`ProxyCommand ncat --proxy 127.0.0.1:7890 --proxy-type socks5 %h %p`), or use Termius or
-PuTTY with a SOCKS5 proxy of 127.0.0.1:7890.
+(`ProxyCommand ncat --proxy 127.0.0.1:7897 --proxy-type socks5 %h %p`), or use Termius or
+PuTTY with a SOCKS5 proxy of 127.0.0.1:7897.
 
 Caveat: this path goes through the proxy you might be about to change. Before you rotate
 keys or change the SNI or ports, make sure a second path works.

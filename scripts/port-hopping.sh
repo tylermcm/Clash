@@ -20,7 +20,11 @@ apply() { # $1 = iptables | ip6tables
   command -v "$ipt" >/dev/null 2>&1 || return 0
   "$ipt" -t nat -L >/dev/null 2>&1 || { echo "warning: $ipt nat table unavailable" >&2; return 0; }
   jump="PREROUTING -p udp -m addrtype --dst-type LOCAL -j $CHAIN"
-  # tear down (idempotent)
+  # tear down (idempotent), including rules left by older versions of this script
+  while "$ipt" -t nat -S PREROUTING 2>/dev/null | grep -q -- '--comment homeproxy-hy2-hop'; do
+    set -- $("$ipt" -t nat -S PREROUTING | grep -- '--comment homeproxy-hy2-hop' | head -n1 | sed 's/^-A //')
+    "$ipt" -t nat -D "$@" || break
+  done
   while "$ipt" -t nat -C $jump 2>/dev/null; do "$ipt" -t nat -D $jump; done
   "$ipt" -t nat -F "$CHAIN" 2>/dev/null && "$ipt" -t nat -X "$CHAIN" 2>/dev/null
   [ "$action" = on ] || return 0

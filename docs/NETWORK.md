@@ -26,8 +26,8 @@ Run `./ctl ports`. On your router (usually http://192.168.1.1 or http://192.168.
 
 Compare the **WAN IP on your router's status page** with `curl -4 ifconfig.me`. If they
 differ, or the router's WAN IP is in `100.64.x.x`–`100.127.x.x`, your ISP uses
-carrier-grade NAT and nothing from outside can reach you over IPv4. `./ctl doctor` flags
-the obvious case. Options:
+carrier-grade NAT and nothing from outside can reach you over IPv4. `./ctl doctor` can't
+detect this from inside your network, so check the router. Options:
 
 * Ask your ISP for a public IPv4 address. Often free, sometimes a small fee.
 * Use IPv6 (section 4) if your ISP provides it.
@@ -63,7 +63,9 @@ good IPv6. Check with `curl -6 ifconfig.me` on the server. To use it:
 * Your router's **IPv6 firewall** must allow inbound TCP 443 and UDP 64443 to the server's
   IPv6 address. That is a separate setting from IPv4 port forwarding.
 * Set `SERVER_ADDRESS` to that IPv6 address, or to a hostname with an AAAA record. Profiles
-  enable IPv6 automatically for IPv6 literals.
+  enable IPv6 automatically for IPv6 literals. The built-in DDNS only updates IPv4 (A)
+  records, so for an AAAA hostname use your router's DDNS. Many home IPv6 prefixes change
+  over time too.
 * Note: if your server has public IPv6 and the router allows it, the proxy is reachable on
   IPv6 even without any port forward. That's harmless, since it requires your keys, but
   worth knowing.

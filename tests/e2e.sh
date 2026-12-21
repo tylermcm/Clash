@@ -27,6 +27,9 @@ bg openssl s_server -accept 127.0.0.1:28443 -cert "$T/t.crt" -key "$T/t.key" -tl
 mkdir -p "$T/www"; echo "hello-through-proxy" > "$T/www/index.html"
 bg python3 -m http.server 28080 --bind 0.0.0.0 -d "$T/www" >"$T/www.log" 2>&1
 bg python3 tests/udp_echo.py 28053
+# a localhost-only service that is NOT in SERVER_SELF_PORTS (must stay unreachable)
+mkdir -p "$T/priv"; echo "private-local-service" > "$T/priv/index.html"
+bg python3 -m http.server 28084 --bind 127.0.0.1 -d "$T/priv" >"$T/priv.log" 2>&1
 
 cat > "$CTL_CONFIG" <<CFG
 SERVER_ADDRESS=127.0.0.1
@@ -76,7 +79,8 @@ for node in Home-REALITY Home-Hysteria2; do
 done
 [ "$(pcurl "http://server.home.arpa:28080/")" = hello-through-proxy ] || fail "server.home.arpa self access"
 ok "server.home.arpa:<SERVER_SELF_PORTS> reaches the server itself"
-if pcurl "http://server.home.arpa:28443/" 5 >/dev/null; then fail "server.home.arpa reached a port not in SERVER_SELF_PORTS"; fi
+sleep 0.3; curl -sf --noproxy '*' http://127.0.0.1:28084/ >/dev/null || fail "test service on 28084 not up"
+if pcurl "http://server.home.arpa:28084/" 5 >/dev/null; then fail "server.home.arpa reached a port not in SERVER_SELF_PORTS"; fi
 ok "server.home.arpa other ports refused"
 SUB=http://server.home.arpa:28082
 pcurl "$SUB/$(tok alice)/clash.yaml" | cmp -s - "$CTL_OUT/clients/alice/clash.yaml" || fail "subscription content mismatch"
@@ -134,6 +138,11 @@ kill $sb; wait $sb 2>/dev/null || true
 # ------------------------------------------------------------- LAN protection
 sed -i 's/^ALLOW_LAN_ACCESS=.*/ALLOW_LAN_ACCESS=false/' "$CTL_CONFIG"
 ./ctl render --test >/dev/null; stop_server; start_server
+python3 - "$CTL_OUT/server/config.json" "$DEST" <<'PY' || fail "own address $DEST missing from the server's reject rules"
+import json,sys
+rules=json.load(open(sys.argv[1]))["route"]["rules"]
+assert any(sys.argv[2]+"/32" in r.get("ip_cidr",[]) and r.get("action")=="reject" for r in rules)
+PY
 run_sb "$T/alice.json"
 if pcurl "$URL" 6 >/dev/null; then fail "proxy reached this host's own address $DEST"; fi
 ok "ALLOW_LAN_ACCESS=false: host's own address refused (TCP)"

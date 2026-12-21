@@ -102,12 +102,14 @@ which of these you're facing.
 - Every device has its own UUID and password. Removing a user revokes them on the next restart.
 - The server refuses to proxy into your home LAN, to itself (any of its addresses), or
   into China.
-  - The one exception is the ports in `SERVER_SELF_PORTS` (default SSH), reachable as
-    `server.home.arpa` through the proxy.
+  - The exceptions are `SERVER_SELF_PORTS` (default SSH) and the subscription server's
+    `SUB_PORT`. Both are reachable only as `server.home.arpa` through the proxy.
   - Known limitation: these checks apply to TCP connections and to the first destination
     of each UDP session. Someone holding a valid key could reuse a UDP session to reach
     LAN addresses. Keys only live on your own devices, so revoke any device you lose.
-- Client control APIs are protected by a per-device secret.
+- The generated profile gives mihomo's local control API a per-device secret. GUI apps
+  replace that with their own settings. In Clash Verge Rev, set a strong secret under
+  Settings → External Controller, since the default is a well-known value.
 - The subscription server only listens on localhost.
 
 ## Tests
