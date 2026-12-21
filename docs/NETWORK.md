@@ -41,6 +41,8 @@ Starlink and most 5G home internet (T-Mobile, Verizon) are CGNAT on IPv4.
    the `sub` route too, then set `DIRECT_NODES=false` so profiles don't waste time on
    unreachable direct nodes. Slower than direct and more dependent on how well Cloudflare
    performs on your Chinese carrier (try a preferred IP via `CF_CONNECT_ADDRESS`).
+   Already run Tailscale? **Tailscale Funnel** ([TAILSCALE.md](TAILSCALE.md)) does the same
+   for free without a domain, but with Tailscale's bandwidth limits.
 3. **IPv6 (often the best option, if available):** CGNAT ISPs frequently give public
    IPv6, and IPv6 isn't behind the NAT. `./ctl doctor` shows whether this server has a
    public IPv6 address. If yes, see section 4. It needs the Chinese network you're on to

@@ -47,6 +47,8 @@ SUB_PORT=28082
 CF_HOSTNAME=cdn.example.com
 CF_TUNNEL_TOKEN=test-token
 CF_LOCAL_PORT=28090
+TS_FUNNEL=true
+TS_FUNNEL_HOSTNAME=homebox.tail1234.ts.net
 SERVER_BLOCK_CN=false
 CLIENT_MIXED_PORT=$MIX
 LOG_LEVEL=info
@@ -135,10 +137,26 @@ curl -sf --noproxy '*' -H "Authorization: Bearer $SECRET" -X PUT "$CTRL/proxies/
 ok "mihomo   -> Cloudflare-WS path (TCP + UDP)"
 kill $mh; wait $mh 2>/dev/null || true
 
+# Tailscale Funnel node: same WebSocket inbound, different public name
+python3 - "$CTL_OUT/clients/bob/sing-box.json" "$T/bob-ts.json" <<'PY'
+import json,sys
+c=json.load(open(sys.argv[1])); c["outbounds"][0]["default"]="Tailscale-Funnel"
+o=[o for o in c["outbounds"] if o["tag"]=="Tailscale-Funnel"][0]
+assert o["server"]=="homebox.tail1234.ts.net" and o["tls"]["server_name"]==o["server"] and o["transport"]["headers"]["Host"]==o["server"]
+o.update(server="127.0.0.1", server_port=28090); o.pop("tls")
+json.dump(c,open(sys.argv[2],"w"))
+PY
+run_sb "$T/bob-ts.json"
+[ "$(pcurl "$URL")" = hello-through-proxy ] || fail "sing-box via Tailscale-Funnel (local)"
+grep -q "https://homebox.tail1234.ts.net:8443/$(tok alice)/clash.yaml" <(./ctl show alice 2>/dev/null) || fail "Funnel subscription URL missing"
+ok "Tailscale-Funnel node + subscription URL (WebSocket path verified locally)"
+kill $sb; wait $sb 2>/dev/null || true
+
 # Cloudflare-only mode (CGNAT): profiles contain only the Cloudflare node
 DIRECT_NODES=false ./ctl render --test >/dev/null
 grep -q 'Home-REALITY' "$CTL_OUT/clients/alice/clash.yaml" && fail "DIRECT_NODES=false still lists direct nodes"
 grep -q 'Cloudflare-WS' "$CTL_OUT/clients/alice/clash.yaml" || fail "Cloudflare node missing in CF-only mode"
+grep -q 'Tailscale-Funnel' "$CTL_OUT/clients/alice/clash.yaml" || fail "Funnel node missing in tunnel-only mode"
 "$MIHOMO" -t -f "$CTL_OUT/clients/alice/clash.yaml" -d "$T/mihomo" >/dev/null 2>&1 || fail "CF-only clash.yaml invalid"
 "$SINGBOX" check -c "$CTL_OUT/clients/alice/sing-box.json" || fail "CF-only sing-box.json invalid"
 ok "DIRECT_NODES=false renders valid Cloudflare-only profiles"

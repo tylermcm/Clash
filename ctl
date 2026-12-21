@@ -58,6 +58,8 @@ DEFAULTS = {
     "CF_TUNNEL_TOKEN": "",
     "CF_CONNECT_ADDRESS": "",
     "CF_LOCAL_PORT": "10080",
+    "TS_FUNNEL": "false",
+    "TS_FUNNEL_HOSTNAME": "",
     "DDNS_CF_API_TOKEN": "",
     "DDNS_IP_VERSION": "4",
     "DIRECT_NODES": "true",
@@ -259,8 +261,10 @@ def validate(cfg: dict) -> None:
              "(one of them is empty)")
     if cfg["DDNS_IP_VERSION"] not in ("4", "6", "both"):
         die("DDNS_IP_VERSION must be 4, 6 or both")
-    if not truthy(cfg["DIRECT_NODES"]) and not cfg["CF_HOSTNAME"]:
-        die("DIRECT_NODES=false leaves no way in: set up the Cloudflare tunnel (CF_HOSTNAME) first")
+    cfg["TS_FUNNEL_HOSTNAME"] = normalize_host(cfg["TS_FUNNEL_HOSTNAME"], "TS_FUNNEL_HOSTNAME")
+    if not truthy(cfg["DIRECT_NODES"]) and not cfg["CF_HOSTNAME"] and not truthy(cfg["TS_FUNNEL"]):
+        die("DIRECT_NODES=false leaves no way in: set up the Cloudflare tunnel (CF_HOSTNAME) "
+            "or Tailscale Funnel (TS_FUNNEL=true) first")
     if cfg["DDNS_CF_API_TOKEN"] and not (cfg["SERVER_ADDRESS"] and not _is_ip(cfg["SERVER_ADDRESS"])):
         die("DDNS_CF_API_TOKEN needs SERVER_ADDRESS set to the hostname to keep updated")
 
@@ -549,7 +553,8 @@ def server_config(cfg: dict, s: dict, container_paths: bool = True,
         elif cfg["HY2_MASQUERADE"]:
             hy2["masquerade"] = _hy2_masquerade(cfg["HY2_MASQUERADE"])
         inbounds.append(hy2)
-    if cfg["CF_HOSTNAME"]:
+    if cfg["CF_HOSTNAME"] or truthy(cfg["TS_FUNNEL"]):
+        # plain WebSocket on localhost; Cloudflare / Tailscale Funnel terminate TLS in front
         inbounds.append({
             "type": "vless",
             "tag": "vless-ws-cf",
@@ -664,7 +669,66 @@ def client_nodes(cfg: dict, s: dict, user: str, addr: str) -> list[dict]:
             "port": 443, "uuid": u["uuid"], "host": cfg["CF_HOSTNAME"],
             "path": s["ws_path"],
         })
+    ts = funnel_hostname(cfg)
+    if ts:
+        # same WebSocket inbound, published by Tailscale Funnel at https://<machine>.<tailnet>.ts.net
+        nodes.append({
+            "kind": "cfws", "name": "Tailscale-Funnel", "server": ts,
+            "port": 443, "uuid": u["uuid"], "host": ts, "path": s["ws_path"],
+        })
     return nodes
+
+
+_funnel_host_cache: dict = {}
+
+
+def funnel_hostname(cfg: dict) -> str:
+    """The node's public Funnel name: TS_FUNNEL_HOSTNAME, else asked from tailscale."""
+    if not truthy(cfg["TS_FUNNEL"]):
+        return ""
+    if cfg["TS_FUNNEL_HOSTNAME"]:
+        return cfg["TS_FUNNEL_HOSTNAME"]
+    if "h" not in _funnel_host_cache:
+        h = ""
+        if shutil.which("tailscale"):
+            r = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True)
+            try:
+                h = json.loads(r.stdout)["Self"]["DNSName"].rstrip(".")
+            except (ValueError, KeyError, TypeError):
+                h = ""
+        _funnel_host_cache["h"] = h
+    if not _funnel_host_cache["h"]:
+        die("TS_FUNNEL=true but the Tailscale name is unknown: is tailscale running and logged in? "
+            "(or set TS_FUNNEL_HOSTNAME=machine.tailnet.ts.net)")
+    return _funnel_host_cache["h"]
+
+
+def funnel(cfg: dict, enable: bool) -> None:
+    """Publish (or withdraw) the WebSocket inbound and subscription server via Tailscale Funnel."""
+    if not shutil.which("tailscale"):
+        if enable:
+            die("TS_FUNNEL=true but the tailscale CLI isn't installed on this machine")
+        return
+    mappings = [("443", cfg["CF_LOCAL_PORT"])]
+    if truthy(cfg["SUB_ENABLED"]):
+        mappings.append(("8443", cfg["SUB_PORT"]))
+    for public, local in mappings:
+        cmd = ["tailscale", "funnel", "--bg", "--yes", f"--https={public}", f"http://127.0.0.1:{local}"]
+        if not enable:
+            cmd = ["tailscale", "funnel", f"--https={public}", "off"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 and "permission" in (r.stderr + r.stdout).lower() and os.geteuid() != 0:
+            r = subprocess.run(["sudo"] + cmd, capture_output=True, text=True)
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode != 0:
+            msg = f"tailscale funnel ({public} -> {local}) failed:\n{out}"
+            if enable:
+                die(msg + "\nFirst time? Funnel must be allowed for this machine: follow the link above, "
+                    "or see docs/TAILSCALE.md.")
+            warn(msg)
+    if enable:
+        info(f"Tailscale Funnel: https://{funnel_hostname(cfg)}/ (proxy)"
+             + (f", :8443 (subscriptions)" if truthy(cfg["SUB_ENABLED"]) else ""))
 
 
 def mihomo_proxy(n: dict) -> dict:
@@ -1081,6 +1145,9 @@ def sub_urls(cfg: dict, s: dict, user: str) -> list[str]:
     urls = [f"http://{SELF_HOST}:{cfg['SUB_PORT']}/{tok}/clash.yaml"]
     if cfg["SUB_HOSTNAME"]:
         urls.append(f"https://{cfg['SUB_HOSTNAME']}/{tok}/clash.yaml")
+    ts = funnel_hostname(cfg)
+    if ts:
+        urls.append(f"https://{ts}:8443/{tok}/clash.yaml")
     return urls
 
 
@@ -1221,6 +1288,8 @@ def cmd_up(args: list[str]) -> None:
     render(cfg)
     compose_up(cfg)
     port_hopping(cfg, True)
+    if truthy(cfg["TS_FUNNEL"]):
+        funnel(cfg, True)
     info("server is up. Next: forward the ports on your router (./ctl ports), then\n"
          "    ./ctl show --qr to get each device's profile.")
 
@@ -1228,6 +1297,8 @@ def cmd_up(args: list[str]) -> None:
 def cmd_down(args: list[str]) -> None:
     cfg = load_config()
     port_hopping(cfg, False)
+    if truthy(cfg["TS_FUNNEL"]):
+        funnel(cfg, False)
     compose(cfg, "down", profiles=list(ALL_PROFILES))
 
 
@@ -1236,6 +1307,8 @@ def cmd_restart(args: list[str]) -> None:
     render(cfg, quiet=True)
     compose_up(cfg, recreate=True)
     port_hopping(cfg, True)
+    if truthy(cfg["TS_FUNNEL"]):
+        funnel(cfg, True)
     info("restarted - if keys, ports, SNI or users changed, re-import profiles on your devices")
 
 
@@ -1252,6 +1325,8 @@ def cmd__update2(args: list[str]) -> None:
     compose(cfg, "pull")
     compose_up(cfg)
     port_hopping(cfg, True)
+    if truthy(cfg["TS_FUNNEL"]):
+        funnel(cfg, True)
     info("updated. Client profiles only need re-importing if ./ctl said keys/ports changed.")
 
 
@@ -1297,7 +1372,7 @@ def cmd_logs(args: list[str]) -> None:
 def cmd_ports(args: list[str]) -> None:
     cfg = load_config()
     if not truthy(cfg["DIRECT_NODES"]):
-        print("DIRECT_NODES=false: Cloudflare-only mode, no port forwarding needed.")
+        print("DIRECT_NODES=false: tunnel-only mode (Cloudflare / Tailscale Funnel), no port forwarding needed.")
         return
     if cfg["DDNS_IP_VERSION"] == "6" or _is_ipv6(cfg["SERVER_ADDRESS"]):
         print("IPv6 mode: there is no forwarding; instead allow these INBOUND to this machine's")
@@ -1490,6 +1565,23 @@ def cmd_doctor(args: list[str]) -> None:
         server_hdr = ""
     check("cloudflare" not in server_hdr.lower(), f"{sni} is not behind Cloudflare",
           f"{sni} is served by Cloudflare - a REALITY target on Cloudflare can be abused/detected; pick another")
+
+    if truthy(cfg["TS_FUNNEL"]):
+        print("Tailscale Funnel:")
+        if not shutil.which("tailscale"):
+            check(False, "", "TS_FUNNEL=true but tailscale isn't installed")
+        else:
+            st = subprocess.run(["tailscale", "funnel", "status"], capture_output=True, text=True)
+            txt = st.stdout + st.stderr
+            check(f"127.0.0.1:{cfg['CF_LOCAL_PORT']}" in txt,
+                  "proxy published on Funnel port 443",
+                  "Funnel doesn't publish the proxy - run ./ctl restart (see docs/TAILSCALE.md)")
+            if truthy(cfg["SUB_ENABLED"]):
+                check(f"127.0.0.1:{cfg['SUB_PORT']}" in txt, "subscriptions published on Funnel port 8443",
+                      "Funnel doesn't publish the subscription server - run ./ctl restart", soft=True)
+            check("Funnel on" in txt or "(Funnel on)" in txt, "Funnel is switched on (public)",
+                  "the mappings exist but Funnel isn't public: allow Funnel for this machine in the "
+                  "Tailscale admin console (docs/TAILSCALE.md)")
 
     print("Running server (informational until ./ctl up):")
     if shutil.which("ss"):
