@@ -44,6 +44,9 @@ HY2_UP_MBPS=${HY2_UP_MBPS:-}
 ALLOW_LAN_ACCESS=true
 SERVER_SELF_PORTS=28080
 SUB_PORT=28082
+CF_HOSTNAME=cdn.example.com
+CF_TUNNEL_TOKEN=test-token
+CF_LOCAL_PORT=28090
 SERVER_BLOCK_CN=false
 CLIENT_MIXED_PORT=$MIX
 LOG_LEVEL=info
@@ -109,6 +112,37 @@ for node in Home-REALITY Home-Hysteria2; do
   ok "sing-box -> $node"
   kill $sb; wait $sb 2>/dev/null || true
 done
+
+# Cloudflare path: cloudflared + Cloudflare's edge terminate TLS and hand plain WebSocket to
+# 127.0.0.1:CF_LOCAL_PORT, so point the Cloudflare node straight there with TLS off.
+python3 - "$CTL_OUT/clients/bob/sing-box.json" "$T/bob-cf.json" <<'PY'
+import json,sys
+c=json.load(open(sys.argv[1])); c["outbounds"][0]["default"]="Cloudflare-WS"
+for o in c["outbounds"]:
+    if o["tag"]=="Cloudflare-WS": o.update(server="127.0.0.1", server_port=28090); o.pop("tls")
+json.dump(c,open(sys.argv[2],"w"))
+PY
+run_sb "$T/bob-cf.json"
+[ "$(pcurl "$URL")" = hello-through-proxy ] || fail "sing-box via Cloudflare-WS (local)"
+ok "sing-box -> Cloudflare-WS path (WebSocket + early data, TLS stripped as by Cloudflare)"
+kill $sb; wait $sb 2>/dev/null || true
+sed -e '/name: "Cloudflare-WS"/,/early-data-header-name/{s/server: "cdn.example.com"/server: "127.0.0.1"/;s/port: 443/port: 28090/;s/tls: true/tls: false/}' \
+    "$CTL_OUT/clients/alice/clash.yaml" > "$T/alice-cf.yaml"
+bg "$MIHOMO" -f "$T/alice-cf.yaml" -d "$T/mihomo" >"$T/mihomo-cf.log" 2>&1; mh=$!; sleep 2
+curl -sf --noproxy '*' -H "Authorization: Bearer $SECRET" -X PUT "$CTRL/proxies/Proxy" -d '{"name":"Cloudflare-WS"}' || fail "select Cloudflare-WS"
+[ "$(pcurl "$URL")" = hello-through-proxy ] || fail "mihomo via Cloudflare-WS (local)"
+[ "$(python3 tests/udp_probe.py $MIX "$DEST:28053")" = OK ] || fail "mihomo UDP via Cloudflare-WS"
+ok "mihomo   -> Cloudflare-WS path (TCP + UDP)"
+kill $mh; wait $mh 2>/dev/null || true
+
+# Cloudflare-only mode (CGNAT): profiles contain only the Cloudflare node
+DIRECT_NODES=false ./ctl render --test >/dev/null
+grep -q 'Home-REALITY' "$CTL_OUT/clients/alice/clash.yaml" && fail "DIRECT_NODES=false still lists direct nodes"
+grep -q 'Cloudflare-WS' "$CTL_OUT/clients/alice/clash.yaml" || fail "Cloudflare node missing in CF-only mode"
+"$MIHOMO" -t -f "$CTL_OUT/clients/alice/clash.yaml" -d "$T/mihomo" >/dev/null 2>&1 || fail "CF-only clash.yaml invalid"
+"$SINGBOX" check -c "$CTL_OUT/clients/alice/sing-box.json" || fail "CF-only sing-box.json invalid"
+ok "DIRECT_NODES=false renders valid Cloudflare-only profiles"
+./ctl render --test >/dev/null
 
 sbconf bob Home-REALITY "$T/bad.json" baduuid; run_sb "$T/bad.json"
 if pcurl "$URL" 6 >/dev/null; then fail "unknown UUID was accepted"; fi

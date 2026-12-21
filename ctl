@@ -59,6 +59,8 @@ DEFAULTS = {
     "CF_CONNECT_ADDRESS": "",
     "CF_LOCAL_PORT": "10080",
     "DDNS_CF_API_TOKEN": "",
+    "DDNS_IP_VERSION": "4",
+    "DIRECT_NODES": "true",
     "ALLOW_LAN_ACCESS": "false",
     "SERVER_SELF_PORTS": "22",
     "SUB_ENABLED": "true",
@@ -255,6 +257,10 @@ def validate(cfg: dict) -> None:
     if bool(cfg["CF_HOSTNAME"]) != bool(cfg["CF_TUNNEL_TOKEN"]):
         warn("set both CF_HOSTNAME and CF_TUNNEL_TOKEN for the Cloudflare fallback "
              "(one of them is empty)")
+    if cfg["DDNS_IP_VERSION"] not in ("4", "6", "both"):
+        die("DDNS_IP_VERSION must be 4, 6 or both")
+    if not truthy(cfg["DIRECT_NODES"]) and not cfg["CF_HOSTNAME"]:
+        die("DIRECT_NODES=false leaves no way in: set up the Cloudflare tunnel (CF_HOSTNAME) first")
     if cfg["DDNS_CF_API_TOKEN"] and not (cfg["SERVER_ADDRESS"] and not _is_ip(cfg["SERVER_ADDRESS"])):
         die("DDNS_CF_API_TOKEN needs SERVER_ADDRESS set to the hostname to keep updated")
 
@@ -631,13 +637,16 @@ def fetch_server_geoip(cfg: dict, quiet: bool) -> None:
 def client_nodes(cfg: dict, s: dict, user: str, addr: str) -> list[dict]:
     """Protocol-neutral description of the nodes a user can connect to."""
     u = s["users"][user]
-    nodes = [{
-        "kind": "reality", "name": "Home-REALITY", "server": addr,
-        "port": port(cfg, "REALITY_PORT"), "uuid": u["uuid"],
-        "sni": cfg["REALITY_SNI"], "pbk": s["reality"]["public_key"],
-        "sid": s["reality"]["short_id"],
-    }]
-    if truthy(cfg["HY2_ENABLED"]):
+    nodes: list[dict] = []
+    direct = truthy(cfg["DIRECT_NODES"])
+    if direct:
+        nodes.append({
+            "kind": "reality", "name": "Home-REALITY", "server": addr,
+            "port": port(cfg, "REALITY_PORT"), "uuid": u["uuid"],
+            "sni": cfg["REALITY_SNI"], "pbk": s["reality"]["public_key"],
+            "sid": s["reality"]["short_id"],
+        })
+    if direct and truthy(cfg["HY2_ENABLED"]):
         nodes.append({
             "kind": "hy2", "name": "Home-Hysteria2", "server": addr,
             "port": port(cfg, "HY2_PORT"), "password": u["hy2_password"],
@@ -712,7 +721,7 @@ def mihomo_config(cfg: dict, nodes: list[dict], controller_secret: str,
                   test_mode: bool = False) -> dict:
     names = [n["name"] for n in nodes]
     domestic_dns = ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"]
-    any_v6 = any(_is_ipv6(n["server"]) for n in nodes)
+    any_v6 = any(_is_ipv6(n["server"]) for n in nodes) or cfg["DDNS_IP_VERSION"] != "4"
     conf = {
         "mixed-port": port(cfg, "CLIENT_MIXED_PORT"),
         "allow-lan": False,
@@ -735,7 +744,7 @@ def mihomo_config(cfg: dict, nodes: list[dict], controller_secret: str,
         },
         "dns": {
             "enable": True,
-            "ipv6": False,
+            "ipv6": any_v6,  # needed to look up an IPv6 (AAAA) server hostname
             "listen": "127.0.0.1:1053",
             "enhanced-mode": "fake-ip",
             "fake-ip-range": "198.18.0.1/16",
@@ -997,7 +1006,7 @@ def render(cfg: dict, quiet: bool = False, test_mode: bool = False) -> dict:
         die("REALITY_SNI is empty - run ./ctl init (it picks one) or set it in config.env")
     s = ensure_secrets(cfg)
     active = users_of(cfg)
-    addr = server_address(cfg)
+    addr = server_address(cfg) if truthy(cfg["DIRECT_NODES"]) else (cfg["SERVER_ADDRESS"] or "")
     if is_cgnat(addr):
         warn(f"{addr} is a carrier-grade NAT address: inbound connections to your home "
              "will not work. Use the Cloudflare tunnel (CF_HOSTNAME / CF_TUNNEL_TOKEN).")
@@ -1018,7 +1027,7 @@ def render(cfg: dict, quiet: bool = False, test_mode: bool = False) -> dict:
         own_ips = host_addresses()
         if _is_ip(addr):
             own_ips.append(addr)
-        elif not test_mode:
+        elif not test_mode and addr:
             pub = detect_public_ip()
             if pub:
                 own_ips.append(pub)
@@ -1098,6 +1107,9 @@ def compose(cfg: dict, *args: str, profiles: list[str] | None = None, check: boo
     for k in ("SINGBOX_IMAGE", "CLOUDFLARED_IMAGE", "DDNS_IMAGE", "SUB_IMAGE", "SUB_PORT",
               "CF_TUNNEL_TOKEN", "DDNS_CF_API_TOKEN", "SERVER_ADDRESS"):
         env[k] = cfg[k]
+    v = cfg["DDNS_IP_VERSION"]
+    env["DDNS_IP4_PROVIDER"] = "cloudflare.trace" if v in ("4", "both") else "none"
+    env["DDNS_IP6_PROVIDER"] = "cloudflare.trace" if v in ("6", "both") else "none"
     cmd = ["docker", "compose", "-f", str(ROOT / "docker-compose.yml"), "-p", "homeproxy"]
     for p in (_profiles(cfg) if profiles is None else profiles):
         cmd += ["--profile", p]
@@ -1284,7 +1296,14 @@ def cmd_logs(args: list[str]) -> None:
 
 def cmd_ports(args: list[str]) -> None:
     cfg = load_config()
-    print("Forward these from your router to this machine's LAN IP:")
+    if not truthy(cfg["DIRECT_NODES"]):
+        print("DIRECT_NODES=false: Cloudflare-only mode, no port forwarding needed.")
+        return
+    if cfg["DDNS_IP_VERSION"] == "6" or _is_ipv6(cfg["SERVER_ADDRESS"]):
+        print("IPv6 mode: there is no forwarding; instead allow these INBOUND to this machine's")
+        print("IPv6 address in your router's IPv6 firewall:")
+    else:
+        print("Forward these from your router to this machine's LAN IP:")
     print(f"  TCP {cfg['REALITY_PORT']:<12} VLESS-REALITY (required)")
     if truthy(cfg["HY2_ENABLED"]):
         print(f"  UDP {cfg['HY2_PORT']:<12} Hysteria2")
@@ -1417,6 +1436,12 @@ def cmd_doctor(args: list[str]) -> None:
     check(pub is not None, f"public IPv4 is {pub}", "could not determine public IP")
     addr = cfg["SERVER_ADDRESS"]
     mine = set(host_addresses()) | ({pub} if pub else set())
+    v6 = sorted(a for a in mine if _is_ipv6(a) and ipaddress.ip_address(a).is_global)
+    if v6:
+        print(f"  [info] public IPv6 on this host: {', '.join(v6)} - usable even behind CGNAT "
+              "(docs/NETWORK.md#4-ipv6)")
+    else:
+        print("  [info] no public IPv6 on this host (behind CGNAT that leaves the Cloudflare tunnel)")
     if addr and not _is_ip(addr):
         ips = _resolve(addr)
         check(bool(ips), f"{addr} resolves to {', '.join(sorted(ips))}", f"{addr} does not resolve")

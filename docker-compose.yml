@@ -46,7 +46,8 @@ services:
       CLOUDFLARE_API_TOKEN: ${DDNS_CF_API_TOKEN:-}
       DOMAINS: ${SERVER_ADDRESS:-}
       PROXIED: "false"
-      IP6_PROVIDER: "none"
+      IP4_PROVIDER: ${DDNS_IP4_PROVIDER:-cloudflare.trace}
+      IP6_PROVIDER: ${DDNS_IP6_PROVIDER:-none}
 
   # Subscription server: serves out/sub/<token>/... on 127.0.0.1 only (SUB_ENABLED=true).
   sub:

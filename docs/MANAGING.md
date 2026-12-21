@@ -49,6 +49,9 @@ Host home-cf
 Protect it with Cloudflare Access (Zero Trust → Access → Applications) using email
 one-time PINs, so only you can reach it.
 
+> **Behind CGNAT** there is no direct SSH, so use #1 and #2. Both work through the
+> Cloudflare tunnel: `server.home.arpa` is reachable over the `Cloudflare-WS` node as well.
+
 ### 3. Direct SSH
 
 If you forward SSH from your router, use a non-standard external port, **key-only** auth

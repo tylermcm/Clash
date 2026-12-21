@@ -23,6 +23,20 @@ US residential IP.
 
 Your apps get all of them in an `Auto` group and fall back automatically when one is blocked.
 
+## Behind CGNAT?
+
+Many ISPs (Starlink, 5G home internet and more) share one public IPv4 address between
+customers, so nothing can connect *in* to your house. While that's the case:
+
+* **Use the Cloudflare tunnel** ([docs/CLOUDFLARE.md](docs/CLOUDFLARE.md)). It needs no
+  inbound connections. Set `DIRECT_NODES=false` until CGNAT is gone.
+* **Check for IPv6** (`./ctl doctor`). If the server has a public IPv6 address you can use
+  the fast direct nodes over IPv6, with `DDNS_IP_VERSION=6`.
+* **Ask the ISP for a public IPv4.** When they do it, flip `DIRECT_NODES=true` and
+  `./ctl restart`. Devices pick up the new nodes through their subscription.
+
+Details: [docs/NETWORK.md](docs/NETWORK.md#2-cgnat).
+
 ## Before you start: the things that strand people abroad
 
 1. **Use a hostname, not your raw home IP.** If your ISP changes your IP while you're in
