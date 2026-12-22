@@ -875,6 +875,13 @@ def _mihomo_rule_provider(behavior: str, path: str) -> dict:
             "proxy": "Proxy"}
 
 
+def direct_hosts(cfg: dict) -> list[str]:
+    """Hosts that serve subscriptions without the proxy. Always reached DIRECT so a broken
+    proxy can never block the subscription update that would fix it."""
+    hosts = [funnel_hostname(cfg), cfg["SUB_HOSTNAME"]] if truthy(cfg["SUB_ENABLED"]) else []
+    return [h for h in dict.fromkeys(hosts) if h]
+
+
 def mihomo_config(cfg: dict, nodes: list[dict], controller_secret: str,
                   test_mode: bool = False) -> dict:
     names = [n["name"] for n in nodes]
@@ -908,7 +915,7 @@ def mihomo_config(cfg: dict, nodes: list[dict], controller_secret: str,
             "fake-ip-range": "198.18.0.1/16",
             "fake-ip-filter": ["*.lan", "*.local", "+.msftconnecttest.com",
                                "+.msftncsi.com", "time.*.com", "ntp.*.com",
-                               "+.stun.*.*", "localhost.ptlogin2.qq.com"],
+                               "+.stun.*.*", "localhost.ptlogin2.qq.com", *direct_hosts(cfg)],
             "default-nameserver": ["223.5.5.5", "119.29.29.29"],
             # used to look up your server's hostname
             "proxy-server-nameserver": domestic_dns,
@@ -918,6 +925,7 @@ def mihomo_config(cfg: dict, nodes: list[dict], controller_secret: str,
             "nameserver": ["https://1.1.1.1/dns-query#Proxy", "https://8.8.8.8/dns-query#Proxy"],
             "nameserver-policy": {
                 "rule-set:cn,private": domestic_dns,
+                **{h: domestic_dns for h in direct_hosts(cfg)},
             },
         },
         "proxies": [mihomo_proxy(n) for n in nodes],
@@ -937,6 +945,7 @@ def mihomo_config(cfg: dict, nodes: list[dict], controller_secret: str,
         },
         "rules": [
             f"DOMAIN,{SELF_HOST},Proxy",
+            *[f"DOMAIN,{h},DIRECT" for h in direct_hosts(cfg)],
             "RULE-SET,private,DIRECT",
             "RULE-SET,private-ip,DIRECT,no-resolve",
             "RULE-SET,cn,DIRECT",
@@ -1013,7 +1022,8 @@ def singbox_client_config(cfg: dict, nodes: list[dict], test_mode: bool = False)
                 {"type": "https", "tag": "dns-cn", "server": "223.5.5.5"},
                 {"type": "fakeip", "tag": "dns-fake", "inet4_range": "198.18.0.0/15"},
             ],
-            "rules": ([{"domain": server_hosts, "server": "dns-cn"}] if server_hosts else []) + [
+            "rules": ([{"domain": sorted(set(server_hosts) | set(direct_hosts(cfg))), "server": "dns-cn"}]
+                      if server_hosts or direct_hosts(cfg) else []) + [
                 {"rule_set": ["geosite-cn"], "server": "dns-cn"},
                 {"query_type": ["A", "AAAA"], "server": "dns-fake"},
             ],
@@ -1039,6 +1049,7 @@ def singbox_client_config(cfg: dict, nodes: list[dict], test_mode: bool = False)
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"domain": [SELF_HOST], "outbound": "Proxy"},
+                *([{"domain": direct_hosts(cfg), "outbound": "direct"}] if direct_hosts(cfg) else []),
                 {"ip_is_private": True, "outbound": "direct"},
                 {"rule_set": ["geosite-cn"], "outbound": "direct"},
                 {"rule_set": ["geolocation-not-cn"], "outbound": "Proxy"},
