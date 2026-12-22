@@ -14,16 +14,18 @@ instead carries normal-looking HTTPS (VLESS over WebSocket), like the Cloudflare
 **Know the limits before relying on it:**
 
 * Tailscale says Funnel traffic has **"non-configurable bandwidth limits"** and doesn't
-  publish them. Expect browsing and messaging to be fine and video to be weak. Measure it.
-* Whether `*.ts.net` is reachable from your Chinese networks is **unknown**. It's one
-  domain shared by every Tailscale user, so if the GFW ever minds it, it goes all at
-  once. Test it on both mobile data and home broadband.
+  publish them. In one real test from mainland China (December 2026) Funnel delivered
+  **~40 Mbps** on fast.com, enough for HD YouTube. Your result depends on your carrier,
+  the time of day and your home upload speed, so measure it.
+* `*.ts.net` was reachable from China in that test, but it's one domain shared by every
+  Tailscale user, so if the GFW ever minds it, it goes all at once. Keep a second path
+  (IPv6 direct nodes or Cloudflare) so a block doesn't cut you off.
 * Funnel takes ports **443** (proxy) and **8443** (subscriptions) of your machine's
   `ts.net` name. If you already `tailscale serve`/`funnel` something on those, it gets
   replaced.
 
-So treat it as a free fallback or a stopgap until CGNAT is gone or you have a domain
-for Cloudflare. If you have both, keep both: `Auto` uses whichever is up.
+It's a perfectly usable main path behind CGNAT, as long as you also have a second one. If
+you have several, keep them all: `Auto` uses whichever is up.
 
 ## Setup
 

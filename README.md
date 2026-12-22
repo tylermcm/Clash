@@ -20,7 +20,7 @@ US residential IP.
 | **REALITY** (primary) | VLESS + XTLS-Vision over TLS 1.3, borrowing a real site's TLS handshake | No domain or cert of your own. Probes get the real site's certificate. No TLS-in-TLS pattern. Chrome-identical ClientHello, including post-quantum key exchange | One TCP stream, so it slows down on very lossy evening links |
 | **Hysteria2** | QUIC with optional "Brutal" congestion control | Fastest on lossy, high-latency China→US paths once you set your bandwidth. Probes see a normal website. A high port dodges most QUIC inspection | Some Chinese ISPs throttle UDP at times (port hopping and obfs help) |
 | **Cloudflare tunnel** (optional) | WebSocket through Cloudflare's CDN | Works even if your home IP is blocked or you're behind CGNAT. Hides your home IP | Slower. Needs a domain (~$10/yr) |
-| **Tailscale Funnel** (optional) | the same WebSocket through Tailscale's relays at `*.ts.net` | Free, no domain, works behind CGNAT | Bandwidth-limited by Tailscale; China reachability untested |
+| **Tailscale Funnel** (optional) | the same WebSocket through Tailscale's relays at `*.ts.net` | Free, no domain, works behind CGNAT. ~40 Mbps from China in a real test | Unpublished bandwidth limit; one shared domain, so keep a second path |
 
 Your apps get all of them in an `Auto` group and fall back automatically when one is blocked.
 
@@ -30,8 +30,8 @@ Many ISPs (Starlink, 5G home internet and more) share one public IPv4 address be
 customers, so nothing can connect *in* to your house. While that's the case:
 
 * **Already have Tailscale on the server?** Turn on **Funnel** with `TS_FUNNEL=true`
-  ([docs/TAILSCALE.md](docs/TAILSCALE.md)). It's free, needs no domain, and works today,
-  but it's bandwidth-limited.
+  ([docs/TAILSCALE.md](docs/TAILSCALE.md)). It's free, needs no domain, and works today.
+  It reached ~40 Mbps from China in a real test.
 * **Use the Cloudflare tunnel** ([docs/CLOUDFLARE.md](docs/CLOUDFLARE.md)). It needs a
   domain (~$10/yr) and is faster than Funnel. Both need no inbound connections. Set
   `DIRECT_NODES=false` until CGNAT is gone.
