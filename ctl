@@ -703,6 +703,13 @@ def funnel_hostname(cfg: dict) -> str:
     return _funnel_host_cache["h"]
 
 
+def _funnel_published(local_port: str, use_sudo: bool = False) -> bool:
+    r = subprocess.run((["sudo"] if use_sudo else []) + ["tailscale", "funnel", "status"],
+                       capture_output=True, text=True)
+    txt = r.stdout + r.stderr
+    return f"127.0.0.1:{local_port}" in txt and "Funnel on" in txt
+
+
 def funnel(cfg: dict, enable: bool) -> None:
     """Publish (or withdraw) the WebSocket inbound and subscription server via Tailscale Funnel."""
     if not shutil.which("tailscale"):
@@ -712,20 +719,33 @@ def funnel(cfg: dict, enable: bool) -> None:
     mappings = [("443", cfg["CF_LOCAL_PORT"])]
     if truthy(cfg["SUB_ENABLED"]):
         mappings.append(("8443", cfg["SUB_PORT"]))
+    use_sudo = False
     for public, local in mappings:
         cmd = ["tailscale", "funnel", "--bg", "--yes", f"--https={public}", f"http://127.0.0.1:{local}"]
         if not enable:
             cmd = ["tailscale", "funnel", f"--https={public}", "off"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0 and "permission" in (r.stderr + r.stdout).lower() and os.geteuid() != 0:
-            r = subprocess.run(["sudo"] + cmd, capture_output=True, text=True)
+        r = subprocess.run((["sudo"] if use_sudo else []) + cmd, capture_output=True, text=True)
         out = (r.stdout + r.stderr).strip()
+        if (r.returncode != 0 and os.geteuid() != 0 and not use_sudo
+                and re.search(r"access denied|permission|operator", out, re.I)):
+            info("tailscale needs root here; retrying with sudo "
+                 "(to avoid this: sudo tailscale set --operator=$USER)")
+            use_sudo = True
+            r = subprocess.run(["sudo"] + cmd, capture_output=True, text=True)
+            out = (r.stdout + r.stderr).strip()
         if r.returncode != 0:
             msg = f"tailscale funnel ({public} -> {local}) failed:\n{out}"
             if enable:
-                die(msg + "\nFirst time? Funnel must be allowed for this machine: follow the link above, "
-                    "or see docs/TAILSCALE.md.")
+                die(msg + "\nSee docs/TAILSCALE.md.")
             warn(msg)
+            continue
+        if enable and not _funnel_published(local, use_sudo):
+            # e.g. Funnel not yet allowed for the tailnet: the CLI prints an enable link and
+            # exits 0 without publishing anything.
+            die("Tailscale did not publish the proxy. Its message was:\n\n"
+                + (out or "(no output)")
+                + "\n\nIf there's a link above, open it, allow Funnel (and HTTPS certificates) "
+                  "for this machine, then run ./ctl restart. More: docs/TAILSCALE.md")
     if enable:
         info(f"Tailscale Funnel: https://{funnel_hostname(cfg)}/ (proxy)"
              + (f", :8443 (subscriptions)" if truthy(cfg["SUB_ENABLED"]) else ""))
@@ -1529,7 +1549,7 @@ def cmd_doctor(args: list[str]) -> None:
     elif addr and pub:
         check(addr == pub, "SERVER_ADDRESS matches public IP",
               f"SERVER_ADDRESS={addr} but your public IP is now {pub}: update it, ./ctl restart, re-import")
-    else:
+    elif truthy(cfg["DIRECT_NODES"]):
         check(False, "", "SERVER_ADDRESS is empty: profiles contain a raw IP that can change - "
               "set up a hostname + DDNS (docs/NETWORK.md)", soft=True)
         baked = set()
@@ -1579,9 +1599,10 @@ def cmd_doctor(args: list[str]) -> None:
             if truthy(cfg["SUB_ENABLED"]):
                 check(f"127.0.0.1:{cfg['SUB_PORT']}" in txt, "subscriptions published on Funnel port 8443",
                       "Funnel doesn't publish the subscription server - run ./ctl restart", soft=True)
-            check("Funnel on" in txt or "(Funnel on)" in txt, "Funnel is switched on (public)",
-                  "the mappings exist but Funnel isn't public: allow Funnel for this machine in the "
-                  "Tailscale admin console (docs/TAILSCALE.md)")
+            if f"127.0.0.1:{cfg['CF_LOCAL_PORT']}" in txt:
+                check("Funnel on" in txt, "Funnel is switched on (public)",
+                      "the mapping exists but is tailnet-only: allow Funnel for this machine in the "
+                      "Tailscale admin console, then ./ctl restart (docs/TAILSCALE.md)")
 
     print("Running server (informational until ./ctl up):")
     if shutil.which("ss"):
@@ -1601,6 +1622,10 @@ def cmd_doctor(args: list[str]) -> None:
                   "port hopping configured but the iptables redirect is missing "
                   "(./ctl restart; sudo ./ctl boot-install to restore it at boot)")
     print()
+    if not truthy(cfg["DIRECT_NODES"]):
+        print("Tunnel-only mode (DIRECT_NODES=false): nothing to forward on the router. Test by opening")
+        print("your subscription URL (./ctl show) in a phone browser with your old VPN off.")
+        sys.exit(1 if fails else 0)
     print("Router port forwarding can't be verified from inside your network. From a phone on")
     print("mobile data (not your Wi-Fi) import the profile and check a node connects, or use an")
     print(f"online TCP port checker against {pub or 'your public IP'}:{cfg['REALITY_PORT']}. From China,")

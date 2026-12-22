@@ -7,6 +7,14 @@ export CTL_CONFIG=$T/config.env CTL_STATE=$T/state CTL_OUT=$T/out CTL_QUIET_ENV=
 cat > "$T/bin/tailscale" <<'FAKE'
 #!/bin/sh
 echo "$*" >> "$FAKE_LOG"
+if [ -n "${FAKE_NOT_ENABLED:-}" ]; then
+  case "$1 $2" in
+    "status --json") echo '{"Self":{"DNSName":"homebox.tail1234.ts.net."}}' ;;
+    "funnel status") echo "No serve config" ;;
+    *) printf '\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n\n' ;;
+  esac
+  exit 0
+fi
 case "$1 $2" in
   "status --json") echo '{"Self":{"DNSName":"homebox.tail1234.ts.net."}}' ;;
   "funnel status") printf 'https://homebox.tail1234.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:10080\n\nhttps://homebox.tail1234.ts.net:8443 (Funnel on)\n|-- / proxy http://127.0.0.1:10081\n' ;;
@@ -33,4 +41,12 @@ missing = [w for w in want if w not in calls]
 assert not missing, missing
 PY
 ./ctl doctor 2>/dev/null | grep -E 'Funnel|published' | grep -q 'FAIL' && fail "doctor flags a healthy Funnel"
+out=$(FAKE_NOT_ENABLED=1 python3 -I - "$PWD/ctl" 2>&1 <<'PY' || true
+import importlib.machinery as m, sys
+c = m.SourceFileLoader("ctl", sys.argv[1]).load_module()
+c.funnel(c.load_config(), True)
+PY
+)
+echo "$out" | grep -q "https://login.tailscale.com/f/funnel" || fail "enable link not shown when Funnel isn't enabled: $out"
+echo "$out" | grep -q "did not publish" || fail "unpublished Funnel not detected"
 echo "ok  ctl drives tailscale funnel correctly (publish, withdraw, auto hostname, doctor)"
