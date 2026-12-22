@@ -1440,9 +1440,15 @@ def cmd_show(args: list[str]) -> None:
         print(f"sing-box      : {r['dir']}/sing-box.json")
         for url in r["subs"]:
             print(f"Subscription  : {url}")
+            # QR for the subscription links that work without the proxy (Funnel / Cloudflare)
+            if "--qr" in args and shutil.which("qrencode") and SELF_HOST not in url:
+                print("  scan to add this subscription in the app:")
+                subprocess.run(["qrencode", "-t", "ansiutf8", url])
         for link in r["links"]:
             print(f"\n{link}")
-            if shutil.which("qrencode") and "--qr" in args:
+            # single-node QR codes only when there's no subscription to scan instead
+            if shutil.which("qrencode") and "--qr" in args and not any(
+                    SELF_HOST not in u for u in r["subs"]):
                 subprocess.run(["qrencode", "-t", "ansiutf8", link])
     if "--qr" in args and not shutil.which("qrencode"):
         warn("install qrencode to print QR codes (sudo apt install qrencode)")
