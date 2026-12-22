@@ -719,33 +719,38 @@ def funnel(cfg: dict, enable: bool) -> None:
     mappings = [("443", cfg["CF_LOCAL_PORT"])]
     if truthy(cfg["SUB_ENABLED"]):
         mappings.append(("8443", cfg["SUB_PORT"]))
+    # Does tailscale need root here? (probe with a read-only command)
     use_sudo = False
-    for public, local in mappings:
-        cmd = ["tailscale", "funnel", "--bg", "--yes", f"--https={public}", f"http://127.0.0.1:{local}"]
-        if not enable:
-            cmd = ["tailscale", "funnel", f"--https={public}", "off"]
-        r = subprocess.run((["sudo"] if use_sudo else []) + cmd, capture_output=True, text=True)
-        out = (r.stdout + r.stderr).strip()
-        if (r.returncode != 0 and os.geteuid() != 0 and not use_sudo
-                and re.search(r"access denied|permission|operator", out, re.I)):
-            info("tailscale needs root here; retrying with sudo "
+    if os.geteuid() != 0:
+        probe = subprocess.run(["tailscale", "funnel", "status"], capture_output=True, text=True)
+        if probe.returncode != 0 and re.search(r"access denied|permission|operator",
+                                               probe.stdout + probe.stderr, re.I):
+            info("tailscale needs root here; using sudo "
                  "(to avoid this: sudo tailscale set --operator=$USER)")
             use_sudo = True
-            r = subprocess.run(["sudo"] + cmd, capture_output=True, text=True)
-            out = (r.stdout + r.stderr).strip()
-        if r.returncode != 0:
-            msg = f"tailscale funnel ({public} -> {local}) failed:\n{out}"
-            if enable:
-                die(msg + "\nSee docs/TAILSCALE.md.")
-            warn(msg)
+    pre = ["sudo"] if use_sudo else []
+    for public, local in mappings:
+        if not enable:
+            r = subprocess.run(pre + ["tailscale", "funnel", f"--https={public}", "off"],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                warn(f"tailscale funnel --https={public} off failed: {(r.stdout + r.stderr).strip()}")
             continue
-        if enable and not _funnel_published(local, use_sudo):
-            # e.g. Funnel not yet allowed for the tailnet: the CLI prints an enable link and
-            # exits 0 without publishing anything.
-            die("Tailscale did not publish the proxy. Its message was:\n\n"
-                + (out or "(no output)")
-                + "\n\nIf there's a link above, open it, allow Funnel (and HTTPS certificates) "
-                  "for this machine, then run ./ctl restart. More: docs/TAILSCALE.md")
+        if _funnel_published(local, use_sudo):
+            continue
+        # Not published yet: run it with the terminal attached. The first time, tailscale
+        # prints a link to allow Funnel and WAITS until you've approved it in the browser.
+        info(f"publishing 127.0.0.1:{local} on Tailscale Funnel port {public} "
+             "(first time: open the link tailscale prints and approve; it then continues)")
+        r = subprocess.run(pre + ["tailscale", "funnel", "--bg", "--yes",
+                                  f"--https={public}", f"http://127.0.0.1:{local}"])
+        if r.returncode != 0:
+            die(f"tailscale funnel ({public} -> {local}) failed (see its message above). "
+                "More: docs/TAILSCALE.md")
+        if not _funnel_published(local, use_sudo):
+            die("Tailscale did not publish the proxy (see its message above). If it showed a "
+                "link, open it, allow Funnel and HTTPS certificates for this machine, then "
+                "run ./ctl restart. More: docs/TAILSCALE.md")
     if enable:
         info(f"Tailscale Funnel: https://{funnel_hostname(cfg)}/ (proxy)"
              + (f", :8443 (subscriptions)" if truthy(cfg["SUB_ENABLED"]) else ""))

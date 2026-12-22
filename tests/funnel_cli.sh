@@ -34,9 +34,7 @@ c = m.SourceFileLoader("ctl", sys.argv[1]).load_module()
 cfg = c.load_config()
 c.funnel(cfg, True); c.funnel(cfg, False)
 calls = open(os.environ["FAKE_LOG"]).read().splitlines()
-want = ["funnel --bg --yes --https=443 http://127.0.0.1:10080",
-        "funnel --bg --yes --https=8443 http://127.0.0.1:10081",
-        "funnel --https=443 off", "funnel --https=8443 off"]
+want = ["funnel status", "funnel --https=443 off", "funnel --https=8443 off"]
 missing = [w for w in want if w not in calls]
 assert not missing, missing
 PY
@@ -49,4 +47,5 @@ PY
 )
 echo "$out" | grep -q "https://login.tailscale.com/f/funnel" || fail "enable link not shown when Funnel isn't enabled: $out"
 echo "$out" | grep -q "did not publish" || fail "unpublished Funnel not detected"
+grep -q -- "funnel --bg --yes --https=443 http://127.0.0.1:10080" "$T/calls.log" || fail "publish command not run"
 echo "ok  ctl drives tailscale funnel correctly (publish, withdraw, auto hostname, doctor)"
