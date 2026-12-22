@@ -20,9 +20,12 @@ instead carries normal-looking HTTPS (VLESS over WebSocket), like the Cloudflare
 * `*.ts.net` was reachable from China in that test, but it's one domain shared by every
   Tailscale user, so if the GFW ever minds it, it goes all at once. Keep a second path
   (IPv6 direct nodes or Cloudflare) so a block doesn't cut you off.
-* Funnel takes ports **443** (proxy) and **8443** (subscriptions) of your machine's
-  `ts.net` name. If you already `tailscale serve`/`funnel` something on those, it gets
-  replaced.
+* Funnel uses ports **10000** (proxy) and **8443** (subscriptions) of your machine's
+  `ts.net` name. ctl refuses to take a port you already `tailscale serve`/`funnel`
+  something else on.
+* Why not 443? When Funnel serves a port, tailscaled listens on it, and REALITY needs 443
+  on all addresses. They can't share it, and sing-box then fails to start with "address
+  already in use". Only set `TS_FUNNEL_PORT=443` if you move `REALITY_PORT` elsewhere.
 
 It's a perfectly usable main path behind CGNAT, as long as you also have a second one. If
 you have several, keep them all: `Auto` uses whichever is up.
@@ -38,7 +41,7 @@ you have several, keep them all: `Auto` uses whichever is up.
    ```
 3. `./ctl restart`. ctl runs:
    ```
-   tailscale funnel --bg --yes --https=443  http://127.0.0.1:10080   # the proxy
+   tailscale funnel --bg --yes --https=10000 http://127.0.0.1:10080  # the proxy
    tailscale funnel --bg --yes --https=8443 http://127.0.0.1:10081   # subscriptions
    ```
    The first time, Tailscale may print a link to **allow Funnel** for your tailnet
@@ -51,8 +54,8 @@ you have several, keep them all: `Auto` uses whichever is up.
    `Tailscale-Funnel` node and a `https://<machine>.<tailnet>.ts.net:8443/<secret>/clash.yaml`
    subscription URL that works without your proxy running, like the Cloudflare one.
 
-`./ctl down` withdraws both mappings (`tailscale funnel --https=443 off`, same for 8443).
-Other serve/funnel settings are left alone.
+`./ctl down` withdraws both mappings. ctl only touches Funnel ports that point at its own
+local ports; your other serve/funnel settings are left alone.
 
 ## Tailscale is still useful for management
 

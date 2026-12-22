@@ -1,51 +1,60 @@
 #!/usr/bin/env bash
-# Checks how ./ctl drives the tailscale CLI, using a fake `tailscale` that records its calls.
+# Checks how ./ctl drives the tailscale CLI, using a stateful fake `tailscale`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T=$PWD/tests/.tmp/funnel; rm -rf "$T"; mkdir -p "$T/bin"
 export CTL_CONFIG=$T/config.env CTL_STATE=$T/state CTL_OUT=$T/out CTL_QUIET_ENV=1
 cat > "$T/bin/tailscale" <<'FAKE'
 #!/bin/sh
-echo "$*" >> "$FAKE_LOG"
-if [ -n "${FAKE_NOT_ENABLED:-}" ]; then
-  case "$1 $2" in
-    "status --json") echo '{"Self":{"DNSName":"homebox.tail1234.ts.net."}}' ;;
-    "funnel status") echo "No serve config" ;;
-    *) printf '\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n\n' ;;
-  esac
-  exit 0
+# state file: lines "PUBLICPORT LOCALPORT"
+echo "$*" >> "$FAKE_LOG"; S=$FAKE_STATE; touch "$S"
+if [ -n "${FAKE_NOT_ENABLED:-}" ] && [ "$1 $2" = "funnel --bg" ]; then
+  printf '\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n\n'; exit 0
 fi
-case "$1 $2" in
+case "$*" in
   "status --json") echo '{"Self":{"DNSName":"homebox.tail1234.ts.net."}}' ;;
-  "funnel status") printf 'https://homebox.tail1234.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:10080\n\nhttps://homebox.tail1234.ts.net:8443 (Funnel on)\n|-- / proxy http://127.0.0.1:10081\n' ;;
+  "funnel status")
+    while read -r p l; do
+      [ "$p" = 443 ] && h="https://homebox.tail1234.ts.net" || h="https://homebox.tail1234.ts.net:$p"
+      printf '%s (Funnel on)\n|-- / proxy http://127.0.0.1:%s\n\n' "$h" "$l"
+    done < "$S" ;;
+  "funnel --bg --yes --https="*)
+    p=${4#--https=}; l=${5##*:}; grep -v "^$p " "$S" > "$S.n" || true; echo "$p $l" >> "$S.n"; mv "$S.n" "$S" ;;
+  "funnel --https="*" off")
+    p=${2#--https=}; grep -v "^$p " "$S" > "$S.n" || true; mv "$S.n" "$S" ;;
 esac
 FAKE
-chmod +x "$T/bin/tailscale"; export PATH=$T/bin:$PATH FAKE_LOG=$T/calls.log
-fail() { echo "FAIL: $*"; cat "$T/calls.log" 2>/dev/null; exit 1; }
-./ctl init >/dev/null
-printf 'DIRECT_NODES=false\nTS_FUNNEL=true\n' >> "$CTL_CONFIG"
-sed -i '/^DIRECT_NODES=true/d;/^TS_FUNNEL=false/d' "$CTL_CONFIG"
-./ctl render >/dev/null
-grep -q '"homebox.tail1234.ts.net"' "$CTL_OUT/clients/me/clash.yaml" || fail "hostname not auto-detected from tailscale status"
-grep -q 'Home-REALITY' "$CTL_OUT/clients/me/clash.yaml" && fail "direct nodes present in tunnel-only mode"
-python3 -I - "$PWD/ctl" <<'PY' || fail "funnel() calls"
-import importlib.machinery as m, os, sys
-c = m.SourceFileLoader("ctl", sys.argv[1]).load_module()
-cfg = c.load_config()
-c.funnel(cfg, True); c.funnel(cfg, False)
-calls = open(os.environ["FAKE_LOG"]).read().splitlines()
-want = ["funnel status", "funnel --https=443 off", "funnel --https=8443 off"]
-missing = [w for w in want if w not in calls]
-assert not missing, missing
-PY
-./ctl doctor 2>/dev/null | grep -E 'Funnel|published' | grep -q 'FAIL' && fail "doctor flags a healthy Funnel"
-out=$(FAKE_NOT_ENABLED=1 python3 -I - "$PWD/ctl" 2>&1 <<'PY' || true
+chmod +x "$T/bin/tailscale"; export PATH=$T/bin:$PATH FAKE_LOG=$T/calls.log FAKE_STATE=$T/funnel.state
+fail() { echo "FAIL: $*"; echo "--- calls"; cat "$T/calls.log" 2>/dev/null; echo "--- state"; cat "$FAKE_STATE" 2>/dev/null; exit 1; }
+call() { python3 -I - "$PWD/ctl" "$1" <<'PY'
 import importlib.machinery as m, sys
 c = m.SourceFileLoader("ctl", sys.argv[1]).load_module()
-c.funnel(c.load_config(), True)
+c.funnel(c.load_config(), sys.argv[2] == "on")
 PY
-)
-echo "$out" | grep -q "https://login.tailscale.com/f/funnel" || fail "enable link not shown when Funnel isn't enabled: $out"
+}
+./ctl init >/dev/null
+sed -i 's/^DIRECT_NODES=.*/DIRECT_NODES=false/; s/^TS_FUNNEL=.*/TS_FUNNEL=true/' "$CTL_CONFIG"
+./ctl render >/dev/null
+grep -q '"homebox.tail1234.ts.net"' "$CTL_OUT/clients/me/clash.yaml" || fail "hostname not auto-detected"
+grep -A3 'name: "Tailscale-Funnel"' "$CTL_OUT/clients/me/clash.yaml" | grep -q 'port: 10000' || fail "Funnel node not on port 10000"
+grep -q 'Home-REALITY' "$CTL_OUT/clients/me/clash.yaml" && fail "direct nodes present in tunnel-only mode"
+
+# migration from the old layout (proxy on 443) + an unrelated mapping that must survive
+printf '443 10080\n8443 10081\n10000 3000\n' > "$FAKE_STATE"
+out=$(call on 2>&1) && fail "should refuse to take port 10000 from another service"
+echo "$out" | grep -q "already used" || fail "no clear message for a foreign mapping: $out"
+printf '443 10080\n8443 10081\n' > "$FAKE_STATE"
+call on >/dev/null 2>&1 || fail "publish failed"
+[ "$(sort "$FAKE_STATE" | tr '\n' ' ')" = "10000 10080 8443 10081 " ] || fail "migration result wrong: $(cat "$FAKE_STATE")"
+call on >/dev/null 2>&1; [ "$(grep -c -- '--bg' "$T/calls.log")" = 1 ] || fail "re-publishing when already published"
+./ctl doctor 2>/dev/null | sed -n '/Tailscale Funnel/,/Running/p' | grep -q FAIL && fail "doctor flags a healthy Funnel"
+printf '9999 5000\n' >> "$FAKE_STATE"
+call off >/dev/null 2>&1
+[ "$(cat "$FAKE_STATE")" = "9999 5000" ] || fail "off removed the wrong mappings: $(cat "$FAKE_STATE")"
+echo "ok  Funnel: migrates 443 -> 10000, keeps other services, idempotent, clean withdraw"
+
+: > "$FAKE_STATE"
+out=$(FAKE_NOT_ENABLED=1 call on 2>&1 || true)
+echo "$out" | grep -q "https://login.tailscale.com/f/funnel" || fail "enable link not shown: $out"
 echo "$out" | grep -q "did not publish" || fail "unpublished Funnel not detected"
-grep -q -- "funnel --bg --yes --https=443 http://127.0.0.1:10080" "$T/calls.log" || fail "publish command not run"
-echo "ok  ctl drives tailscale funnel correctly (publish, withdraw, auto hostname, doctor)"
+echo "ok  Funnel: first-time enable link is shown and a missing publish is reported"

@@ -60,6 +60,7 @@ DEFAULTS = {
     "CF_LOCAL_PORT": "10080",
     "TS_FUNNEL": "false",
     "TS_FUNNEL_HOSTNAME": "",
+    "TS_FUNNEL_PORT": "10000",
     "DDNS_CF_API_TOKEN": "",
     "DDNS_IP_VERSION": "4",
     "DIRECT_NODES": "true",
@@ -262,6 +263,11 @@ def validate(cfg: dict) -> None:
     if cfg["DDNS_IP_VERSION"] not in ("4", "6", "both"):
         die("DDNS_IP_VERSION must be 4, 6 or both")
     cfg["TS_FUNNEL_HOSTNAME"] = normalize_host(cfg["TS_FUNNEL_HOSTNAME"], "TS_FUNNEL_HOSTNAME")
+    if cfg["TS_FUNNEL_PORT"] not in ("443", "10000"):
+        die("TS_FUNNEL_PORT must be 10000 or 443 (Funnel's 8443 carries the subscriptions)")
+    if truthy(cfg["TS_FUNNEL"]) and cfg["TS_FUNNEL_PORT"] == cfg["REALITY_PORT"]:
+        die(f"TS_FUNNEL_PORT and REALITY_PORT are both {cfg['REALITY_PORT']}: tailscale and sing-box "
+            "can't share a port. Use TS_FUNNEL_PORT=10000.")
     if not truthy(cfg["DIRECT_NODES"]) and not cfg["CF_HOSTNAME"] and not truthy(cfg["TS_FUNNEL"]):
         die("DIRECT_NODES=false leaves no way in: set up the Cloudflare tunnel (CF_HOSTNAME) "
             "or Tailscale Funnel (TS_FUNNEL=true) first")
@@ -674,7 +680,7 @@ def client_nodes(cfg: dict, s: dict, user: str, addr: str) -> list[dict]:
         # same WebSocket inbound, published by Tailscale Funnel at https://<machine>.<tailnet>.ts.net
         nodes.append({
             "kind": "cfws", "name": "Tailscale-Funnel", "server": ts,
-            "port": 443, "uuid": u["uuid"], "host": ts, "path": s["ws_path"],
+            "port": int(cfg["TS_FUNNEL_PORT"]), "uuid": u["uuid"], "host": ts, "path": s["ws_path"],
         })
     return nodes
 
@@ -703,22 +709,39 @@ def funnel_hostname(cfg: dict) -> str:
     return _funnel_host_cache["h"]
 
 
-def _funnel_published(local_port: str, use_sudo: bool = False) -> bool:
+def _funnel_mappings(use_sudo: bool = False) -> dict[str, tuple[str, bool]]:
+    """Current `tailscale funnel status` as {public port: (local port, funnel_on)}."""
     r = subprocess.run((["sudo"] if use_sudo else []) + ["tailscale", "funnel", "status"],
                        capture_output=True, text=True)
-    txt = r.stdout + r.stderr
-    return f"127.0.0.1:{local_port}" in txt and "Funnel on" in txt
+    out: dict[str, tuple[str, bool]] = {}
+    cur = None
+    for line in (r.stdout or "").splitlines():
+        m = re.match(r"^https://[^\s/:]+(?::(\d+))?\S*\s+\((.*?)\)", line.strip())
+        if m:
+            cur = (m.group(1) or "443", "Funnel on" in m.group(2))
+            continue
+        m = re.search(r"proxy https?://127\.0\.0\.1:(\d+)", line)
+        if m and cur:
+            out[cur[0]] = (m.group(1), cur[1])
+    return out
+
+
+def _funnel_published(local_port: str, use_sudo: bool = False) -> bool:
+    return any(l == str(local_port) and on for l, on in _funnel_mappings(use_sudo).values())
 
 
 def funnel(cfg: dict, enable: bool) -> None:
-    """Publish (or withdraw) the WebSocket inbound and subscription server via Tailscale Funnel."""
+    """Publish (or withdraw) the WebSocket inbound and subscription server via Tailscale Funnel.
+
+    Only touches Funnel ports that point at OUR local ports; anything else you serve is left alone."""
     if not shutil.which("tailscale"):
         if enable:
             die("TS_FUNNEL=true but the tailscale CLI isn't installed on this machine")
         return
-    mappings = [("443", cfg["CF_LOCAL_PORT"])]
+    want = {cfg["TS_FUNNEL_PORT"]: cfg["CF_LOCAL_PORT"]}
     if truthy(cfg["SUB_ENABLED"]):
-        mappings.append(("8443", cfg["SUB_PORT"]))
+        want["8443"] = cfg["SUB_PORT"]
+    ours = {cfg["CF_LOCAL_PORT"], cfg["SUB_PORT"]}
     # Does tailscale need root here? (probe with a read-only command)
     use_sudo = False
     if os.geteuid() != 0:
@@ -729,17 +752,26 @@ def funnel(cfg: dict, enable: bool) -> None:
                  "(to avoid this: sudo tailscale set --operator=$USER)")
             use_sudo = True
     pre = ["sudo"] if use_sudo else []
-    for public, local in mappings:
-        if not enable:
+    current = _funnel_mappings(use_sudo)
+    # withdraw our mappings that shouldn't be there (all of them when disabling; old ports otherwise)
+    for public, (local, _on) in current.items():
+        if local in ours and (not enable or want.get(public) != local):
             r = subprocess.run(pre + ["tailscale", "funnel", f"--https={public}", "off"],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 warn(f"tailscale funnel --https={public} off failed: {(r.stdout + r.stderr).strip()}")
+            elif enable:
+                info(f"removed old Tailscale Funnel mapping on port {public}")
+    if not enable:
+        return
+    for public, local in want.items():
+        if current.get(public) == (local, True):
             continue
-        if _funnel_published(local, use_sudo):
-            continue
-        # Not published yet: run it with the terminal attached. The first time, tailscale
-        # prints a link to allow Funnel and WAITS until you've approved it in the browser.
+        if public in current and current[public][0] not in ours:
+            die(f"Tailscale Funnel/Serve port {public} is already used for 127.0.0.1:{current[public][0]} "
+                f"(something else of yours). Free it or change TS_FUNNEL_PORT.")
+        # Run with the terminal attached: the first time, tailscale prints a link to allow
+        # Funnel and WAITS until you've approved it in the browser.
         info(f"publishing 127.0.0.1:{local} on Tailscale Funnel port {public} "
              "(first time: open the link tailscale prints and approve; it then continues)")
         r = subprocess.run(pre + ["tailscale", "funnel", "--bg", "--yes",
@@ -747,13 +779,31 @@ def funnel(cfg: dict, enable: bool) -> None:
         if r.returncode != 0:
             die(f"tailscale funnel ({public} -> {local}) failed (see its message above). "
                 "More: docs/TAILSCALE.md")
-        if not _funnel_published(local, use_sudo):
+        if _funnel_mappings(use_sudo).get(public) != (local, True):
             die("Tailscale did not publish the proxy (see its message above). If it showed a "
                 "link, open it, allow Funnel and HTTPS certificates for this machine, then "
                 "run ./ctl restart. More: docs/TAILSCALE.md")
-    if enable:
-        info(f"Tailscale Funnel: https://{funnel_hostname(cfg)}/ (proxy)"
-             + (f", :8443 (subscriptions)" if truthy(cfg["SUB_ENABLED"]) else ""))
+    p = cfg["TS_FUNNEL_PORT"]
+    info(f"Tailscale Funnel: https://{funnel_hostname(cfg)}{'' if p == '443' else ':' + p}/ (proxy)"
+         + (", :8443 (subscriptions)" if truthy(cfg["SUB_ENABLED"]) else ""))
+
+
+def wait_healthy(cfg: dict) -> None:
+    """After (re)starting, make sure sing-box stays up instead of crash-looping."""
+    import time
+    q = lambda: subprocess.run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}",
+                                "homeproxy-sing-box"], capture_output=True, text=True).stdout.split()
+    first = q()
+    time.sleep(4)
+    now = q()
+    if now and now[0] == "running" and first[1:] == now[1:]:
+        return
+    logs = subprocess.run(["docker", "logs", "--tail", "5", "homeproxy-sing-box"],
+                          capture_output=True, text=True)
+    die("sing-box is not staying up. Its last log lines:\n"
+        + (logs.stdout + logs.stderr).strip()
+        + "\n(\"address already in use\" = another program has one of its ports; see "
+          "docs/TROUBLESHOOTING.md)")
 
 
 def mihomo_proxy(n: dict) -> dict:
@@ -1311,10 +1361,10 @@ def cmd_up(args: list[str]) -> None:
         cmd_init([])
     cfg = load_config()
     render(cfg)
+    funnel(cfg, truthy(cfg["TS_FUNNEL"]))
     compose_up(cfg)
+    wait_healthy(cfg)
     port_hopping(cfg, True)
-    if truthy(cfg["TS_FUNNEL"]):
-        funnel(cfg, True)
     info("server is up. Next: forward the ports on your router (./ctl ports), then\n"
          "    ./ctl show --qr to get each device's profile.")
 
@@ -1322,18 +1372,17 @@ def cmd_up(args: list[str]) -> None:
 def cmd_down(args: list[str]) -> None:
     cfg = load_config()
     port_hopping(cfg, False)
-    if truthy(cfg["TS_FUNNEL"]):
-        funnel(cfg, False)
+    funnel(cfg, False)
     compose(cfg, "down", profiles=list(ALL_PROFILES))
 
 
 def cmd_restart(args: list[str]) -> None:
     cfg = load_config()
     render(cfg, quiet=True)
+    funnel(cfg, truthy(cfg["TS_FUNNEL"]))
     compose_up(cfg, recreate=True)
+    wait_healthy(cfg)
     port_hopping(cfg, True)
-    if truthy(cfg["TS_FUNNEL"]):
-        funnel(cfg, True)
     info("restarted - if keys, ports, SNI or users changed, re-import profiles on your devices")
 
 
@@ -1348,10 +1397,10 @@ def cmd__update2(args: list[str]) -> None:
     cfg = load_config()
     render(cfg, quiet=True)
     compose(cfg, "pull")
+    funnel(cfg, truthy(cfg["TS_FUNNEL"]))
     compose_up(cfg)
+    wait_healthy(cfg)
     port_hopping(cfg, True)
-    if truthy(cfg["TS_FUNNEL"]):
-        funnel(cfg, True)
     info("updated. Client profiles only need re-importing if ./ctl said keys/ports changed.")
 
 
@@ -1602,20 +1651,29 @@ def cmd_doctor(args: list[str]) -> None:
         if not shutil.which("tailscale"):
             check(False, "", "TS_FUNNEL=true but tailscale isn't installed")
         else:
-            st = subprocess.run(["tailscale", "funnel", "status"], capture_output=True, text=True)
-            txt = st.stdout + st.stderr
-            check(f"127.0.0.1:{cfg['CF_LOCAL_PORT']}" in txt,
-                  "proxy published on Funnel port 443",
-                  "Funnel doesn't publish the proxy - run ./ctl restart (see docs/TAILSCALE.md)")
+            cur = _funnel_mappings()
+            p = cfg["TS_FUNNEL_PORT"]
+            check(cur.get(p, ("",))[0] == cfg["CF_LOCAL_PORT"],
+                  f"proxy published on Funnel port {p}",
+                  f"Funnel doesn't publish the proxy on port {p} - run ./ctl restart (docs/TAILSCALE.md)")
             if truthy(cfg["SUB_ENABLED"]):
-                check(f"127.0.0.1:{cfg['SUB_PORT']}" in txt, "subscriptions published on Funnel port 8443",
+                check(cur.get("8443", ("",))[0] == cfg["SUB_PORT"], "subscriptions published on Funnel port 8443",
                       "Funnel doesn't publish the subscription server - run ./ctl restart", soft=True)
-            if f"127.0.0.1:{cfg['CF_LOCAL_PORT']}" in txt:
-                check("Funnel on" in txt, "Funnel is switched on (public)",
+            if cur.get(p, ("",))[0] == cfg["CF_LOCAL_PORT"]:
+                check(cur[p][1], "Funnel is switched on (public)",
                       "the mapping exists but is tailnet-only: allow Funnel for this machine in the "
                       "Tailscale admin console, then ./ctl restart (docs/TAILSCALE.md)")
+            stale = [q for q, (l, _) in cur.items() if l == cfg["CF_LOCAL_PORT"] and q != p]
+            check(not stale, "no stale Funnel mappings",
+                  f"old Funnel mapping on port {', '.join(stale)} still points at the proxy - ./ctl restart removes it")
 
     print("Running server (informational until ./ctl up):")
+    if has_docker:
+        st = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}} {{.State.Restarting}}",
+                             "homeproxy-sing-box"], capture_output=True, text=True).stdout.split()
+        if st:
+            check(st == ["running", "false"], "sing-box container running",
+                  f"sing-box container is {' '.join(st)} - see `docker logs --tail 20 homeproxy-sing-box`")
     if shutil.which("ss"):
         tcp = subprocess.run(["ss", "-Hltn"], capture_output=True, text=True).stdout
         udp = subprocess.run(["ss", "-Hlun"], capture_output=True, text=True).stdout

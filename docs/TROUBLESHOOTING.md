@@ -15,6 +15,19 @@ Start with `./ctl doctor` and `./ctl logs` on the server.
 Test on both home broadband and mobile data. China Telecom, Unicom and Mobile behave
 differently, and a block on one doesn't mean all.
 
+## sing-box keeps restarting ("address already in use")
+
+`docker ps` shows `homeproxy-sing-box` as *Restarting*, and `docker logs homeproxy-sing-box`
+says `bind: address already in use`. Another program holds one of its ports: TCP
+`REALITY_PORT` (443) or UDP `HY2_PORT` (64443).
+
+* Find it: `sudo ss -ltnp 'sport = :443'` and `sudo ss -lunp 'sport = :64443'`.
+* **tailscaled** listed: a `tailscale serve`/`funnel` on 443. Use `TS_FUNNEL_PORT=10000`
+  (the default), and `./ctl restart` removes the old mapping.
+* Anything else (nginx, Caddy, a NAS UI): stop it, or move `REALITY_PORT` to another port.
+
+`./ctl up` / `restart` now check that sing-box stays up and show its log if it doesn't.
+
 ## Nothing connects
 
 1. `docker ps` should show `homeproxy-sing-box`.
