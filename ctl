@@ -742,24 +742,43 @@ def funnel(cfg: dict, enable: bool) -> None:
     if truthy(cfg["SUB_ENABLED"]):
         want["8443"] = cfg["SUB_PORT"]
     ours = {cfg["CF_LOCAL_PORT"], cfg["SUB_PORT"]}
-    # Does tailscale need root here? (probe with a read-only command)
+    # Reading the Funnel config works unprivileged; changing it may need root (unless
+    # `tailscale set --operator=$USER` was run). Start without sudo, switch on "access denied".
+    state = {"sudo": False}
+
+    def ts_write(args: list[str], live: bool) -> tuple[int, str]:
+        """Run a tailscale command that changes config. live=True echoes output as it comes
+        (the first-time Funnel enable link must be visible while tailscale waits)."""
+        for attempt in (0, 1):
+            cmd = (["sudo"] if state["sudo"] else []) + ["tailscale"] + args
+            if live:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                lines = []
+                for line in proc.stdout:
+                    lines.append(line)
+                    if not re.search(r"access denied|use 'sudo tailscale|to not require root", line, re.I):
+                        print(line, end="", flush=True)
+                rc, out = proc.wait(), "".join(lines)
+            else:
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                rc, out = r.returncode, r.stdout + r.stderr
+            if (rc != 0 and attempt == 0 and not state["sudo"] and os.geteuid() != 0
+                    and re.search(r"access denied|operator", out, re.I)):
+                info("tailscale needs root to change Funnel here; using sudo "
+                     "(to avoid this: sudo tailscale set --operator=$USER)")
+                state["sudo"] = True
+                continue
+            return rc, out
+        return rc, out
+
     use_sudo = False
-    if os.geteuid() != 0:
-        probe = subprocess.run(["tailscale", "funnel", "status"], capture_output=True, text=True)
-        if probe.returncode != 0 and re.search(r"access denied|permission|operator",
-                                               probe.stdout + probe.stderr, re.I):
-            info("tailscale needs root here; using sudo "
-                 "(to avoid this: sudo tailscale set --operator=$USER)")
-            use_sudo = True
-    pre = ["sudo"] if use_sudo else []
     current = _funnel_mappings(use_sudo)
     # withdraw our mappings that shouldn't be there (all of them when disabling; old ports otherwise)
     for public, (local, _on) in current.items():
         if local in ours and (not enable or want.get(public) != local):
-            r = subprocess.run(pre + ["tailscale", "funnel", f"--https={public}", "off"],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                warn(f"tailscale funnel --https={public} off failed: {(r.stdout + r.stderr).strip()}")
+            rc, out = ts_write(["funnel", f"--https={public}", "off"], live=False)
+            if rc != 0:
+                warn(f"tailscale funnel --https={public} off failed: {out.strip()}")
             elif enable:
                 info(f"removed old Tailscale Funnel mapping on port {public}")
     if not enable:
@@ -774,9 +793,9 @@ def funnel(cfg: dict, enable: bool) -> None:
         # Funnel and WAITS until you've approved it in the browser.
         info(f"publishing 127.0.0.1:{local} on Tailscale Funnel port {public} "
              "(first time: open the link tailscale prints and approve; it then continues)")
-        r = subprocess.run(pre + ["tailscale", "funnel", "--bg", "--yes",
-                                  f"--https={public}", f"http://127.0.0.1:{local}"])
-        if r.returncode != 0:
+        rc, _ = ts_write(["funnel", "--bg", "--yes", f"--https={public}", f"http://127.0.0.1:{local}"],
+                         live=True)
+        if rc != 0:
             die(f"tailscale funnel ({public} -> {local}) failed (see its message above). "
                 "More: docs/TAILSCALE.md")
         if _funnel_mappings(use_sudo).get(public) != (local, True):

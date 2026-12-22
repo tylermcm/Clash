@@ -7,7 +7,10 @@ export CTL_CONFIG=$T/config.env CTL_STATE=$T/state CTL_OUT=$T/out CTL_QUIET_ENV=
 cat > "$T/bin/tailscale" <<'FAKE'
 #!/bin/sh
 # state file: lines "PUBLICPORT LOCALPORT"
-echo "$*" >> "$FAKE_LOG"; S=$FAKE_STATE; touch "$S"
+echo "${FAKE_AS_ROOT:+[root] }$*" >> "$FAKE_LOG"; S=$FAKE_STATE; touch "$S"
+if [ -n "${FAKE_REQUIRE_ROOT:-}" ] && [ -z "${FAKE_AS_ROOT:-}" ] && [ "$1" = funnel ] && [ "$2" != status ]; then
+  printf "sending serve config: Access denied: serve config denied\n\nUse 'sudo tailscale %s'.\nTo not require root, use 'sudo tailscale set --operator=\$USER' once.\n" "$*" >&2; exit 1
+fi
 if [ -n "${FAKE_NOT_ENABLED:-}" ] && [ "$1 $2" = "funnel --bg" ]; then
   printf '\nFunnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n\n'; exit 0
 fi
@@ -24,7 +27,9 @@ case "$*" in
     p=${2#--https=}; grep -v "^$p " "$S" > "$S.n" || true; mv "$S.n" "$S" ;;
 esac
 FAKE
-chmod +x "$T/bin/tailscale"; export PATH=$T/bin:$PATH FAKE_LOG=$T/calls.log FAKE_STATE=$T/funnel.state
+chmod +x "$T/bin/tailscale"
+printf '#!/bin/sh\nFAKE_AS_ROOT=1 exec "$@"\n' > "$T/bin/sudo"; chmod +x "$T/bin/sudo"
+export PATH=$T/bin:$PATH FAKE_LOG=$T/calls.log FAKE_STATE=$T/funnel.state
 fail() { echo "FAIL: $*"; echo "--- calls"; cat "$T/calls.log" 2>/dev/null; echo "--- state"; cat "$FAKE_STATE" 2>/dev/null; exit 1; }
 call() { python3 -I - "$PWD/ctl" "$1" <<'PY'
 import importlib.machinery as m, sys
@@ -58,3 +63,15 @@ out=$(FAKE_NOT_ENABLED=1 call on 2>&1 || true)
 echo "$out" | grep -q "https://login.tailscale.com/f/funnel" || fail "enable link not shown: $out"
 echo "$out" | grep -q "did not publish" || fail "unpublished Funnel not detected"
 echo "ok  Funnel: first-time enable link is shown and a missing publish is reported"
+if [ "$(id -u)" != 0 ]; then
+  printf '443 10080\n8443 10081\n' > "$FAKE_STATE"; : > "$T/calls.log"
+  out=$(FAKE_REQUIRE_ROOT=1 call on 2>&1) || fail "publish with root-only tailscale failed: $out"
+  [ "$(sort "$FAKE_STATE" | tr '\n' ' ')" = "10000 10080 8443 10081 " ] || fail "sudo migration wrong: $(cat "$FAKE_STATE")"
+  grep -q '^\[root\] funnel --https=443 off' "$T/calls.log" || fail "off not retried with sudo"
+  grep -q '^\[root\] funnel --bg --yes --https=10000' "$T/calls.log" || fail "publish not retried with sudo"
+  echo "$out" | grep -q "Access denied" && fail "raw access-denied noise shown to the user: $out"
+  echo "ok  Funnel: falls back to sudo when tailscale denies an unprivileged change"
+else
+  echo "skip sudo-fallback check (run as a non-root user to include it)"
+fi
+: # end is shown and a missing publish is reported"
